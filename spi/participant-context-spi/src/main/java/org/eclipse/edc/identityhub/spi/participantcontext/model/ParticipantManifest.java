@@ -16,10 +16,10 @@ package org.eclipse.edc.identityhub.spi.participantcontext.model;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonFormat;
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import org.eclipse.edc.iam.did.spi.document.Service;
 import org.eclipse.edc.participantcontext.spi.types.ParticipantContextState;
+import tools.jackson.databind.annotation.JsonDeserialize;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -40,6 +40,8 @@ public class ParticipantManifest {
     private List<String> scopes = new ArrayList<>();
     private Set<Service> serviceEndpoints = new HashSet<>();
     private boolean isActive;
+    private boolean provisionStsAccount = true;
+    private boolean provisionApiKey = true;
     private String participantContextId;
     private String did;
     private String apiKeyAlias;
@@ -51,6 +53,10 @@ public class ParticipantManifest {
         return additionalProperties;
     }
 
+    /**
+     * Returns the vault alias of the STS client secret: the value of the additional property {@code clientSecret} if
+     * set, otherwise {@code <participantContextId>-sts-client-secret}.
+     */
     public String clientSecretAlias() {
         return ofNullable(additionalProperties.get("clientSecret")).map(Object::toString).orElseGet(() -> participantContextId + "-sts-client-secret");
     }
@@ -68,6 +74,22 @@ public class ParticipantManifest {
      */
     public boolean isActive() {
         return isActive;
+    }
+
+    /**
+     * Indicates whether an STS account should be provisioned for this participant during creation. When {@code false}, the STS account provisioning
+     * phase is skipped entirely. Defaults to {@code true}.
+     */
+    public boolean isProvisionStsAccount() {
+        return provisionStsAccount;
+    }
+
+    /**
+     * Indicates whether an API key should be provisioned for this participant during creation. When {@code false}, the API key generation and
+     * vault storage phase is skipped entirely, and the API key is {@code null} in the response. Defaults to {@code true}.
+     */
+    public boolean isProvisionApiKey() {
+        return provisionApiKey;
     }
 
     /**
@@ -130,6 +152,16 @@ public class ParticipantManifest {
 
         public Builder active(boolean isActive) {
             manifest.isActive = isActive;
+            return this;
+        }
+
+        public Builder provisionStsAccount(boolean provisionStsAccount) {
+            manifest.provisionStsAccount = provisionStsAccount;
+            return this;
+        }
+
+        public Builder provisionApiKey(boolean provisionApiKey) {
+            manifest.provisionApiKey = provisionApiKey;
             return this;
         }
 

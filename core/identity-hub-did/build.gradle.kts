@@ -7,15 +7,15 @@ dependencies {
     api(project(":spi:participant-context-spi"))
 
     implementation(project(":spi:keypair-spi"))
-    implementation(libs.edc.spi.transaction)
-    implementation(libs.edc.lib.common.crypto)
-    implementation(libs.edc.lib.store)
+    implementation(project(":core:lib:keypair-lib"))
+    implementation(libs.edc.spi.core)
+    implementation(libs.edc.lib.core)
+    implementation(libs.edc.lib.controlplane)
     implementation(libs.opentelemetry.api)
     implementation(libs.opentelemetry.instrumentation.annotations)
 
-    testImplementation(libs.edc.lib.query)
     testImplementation(libs.edc.junit)
-    testImplementation(libs.edc.lib.keys)
     testImplementation(testFixtures(project(":spi:did-spi")))
+    testImplementation(testFixtures(project(":core:lib:common-lib")))
     testRuntimeOnly(libs.edc.jsonld)
 }

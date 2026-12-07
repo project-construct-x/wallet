@@ -20,11 +20,16 @@ import org.eclipse.edc.sql.translation.PostgresqlOperatorTranslator;
 import org.eclipse.edc.sql.translation.SqlQueryStatement;
 
 import static java.lang.String.format;
+import static org.eclipse.edc.sql.statement.SqlExecuteStatement.equalTo;
 
+/**
+ * Builds the SQL templates of the {@link CredentialStoreStatements} from its table and column names. The insert uses
+ * {@code ON CONFLICT DO NOTHING}. Queries are translated with the {@link VerifiableCredentialResourceMapping}.
+ */
 public class BaseSqlDialectStatements implements CredentialStoreStatements {
     @Override
     public String getInsertTemplate() {
-        return executeStatement()
+        var insert = executeStatement()
                 .column(getIdColumn())
                 .column(getCreateTimestampColumn())
                 .column(getIssuerIdColumn())
@@ -39,12 +44,15 @@ public class BaseSqlDialectStatements implements CredentialStoreStatements {
                 .column(getParticipantContextIdColumn())
                 .column(getUsageColumn())
                 .insertInto(getCredentialResourceTable());
+        // a row that conflicts with an existing one is not inserted. Unlike a failed statement, this does not abort the
+        // surrounding transaction
+        return insert.replaceFirst(";\\s*$", "") + " ON CONFLICT DO NOTHING;";
     }
 
     @Override
     public String getUpdateTemplate() {
+        // a credential is identified by its owner and its ID, so neither is changed
         return executeStatement()
-                .column(getIdColumn())
                 .column(getCreateTimestampColumn())
                 .column(getIssuerIdColumn())
                 .column(getHolderIdColumn())
@@ -55,20 +63,18 @@ public class BaseSqlDialectStatements implements CredentialStoreStatements {
                 .column(getVcFormatColumn())
                 .column(getRawVcColumn())
                 .jsonColumn(getVerifiableCredentialColumn())
-                .column(getParticipantContextIdColumn())
                 .column(getUsageColumn())
-                .update(getCredentialResourceTable(), getIdColumn());
+                .update(getCredentialResourceTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override
     public String getDeleteByIdTemplate() {
-        return executeStatement().delete(getCredentialResourceTable(), getIdColumn());
+        return executeStatement().delete(getCredentialResourceTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override
     public String getFindByIdTemplate() {
-        return format("SELECT * FROM %s WHERE %s = ?", getCredentialResourceTable(), getIdColumn());
-
+        return format("SELECT * FROM %s WHERE %s = ? AND %s = ?", getCredentialResourceTable(), getParticipantContextIdColumn(), getIdColumn());
     }
 
     @Override

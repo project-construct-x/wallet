@@ -14,41 +14,48 @@
 
 package org.eclipse.edc.identityhub.keypairs;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.gen.OctetKeyPairGenerator;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairAdded;
+import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairEventListener;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairObservable;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairResource;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairState;
 import org.eclipse.edc.identityhub.spi.keypair.store.KeyPairResourceStore;
 import org.eclipse.edc.identityhub.spi.participantcontext.events.ParticipantContextDeleted;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyDescriptor;
+import org.eclipse.edc.identityhub.transaction.TrackingTransactionContext;
 import org.eclipse.edc.identityhub.transit.TransitEngine;
 import org.eclipse.edc.identityhub.transit.TransitKeyDescriptor;
 import org.eclipse.edc.participantcontext.spi.store.ParticipantContextStore;
 import org.eclipse.edc.participantcontext.spi.types.ParticipantContext;
 import org.eclipse.edc.participantcontext.spi.types.ParticipantContextState;
 import org.eclipse.edc.spi.event.EventEnvelope;
+import org.eclipse.edc.spi.monitor.Monitor;
+import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.result.Result;
+import org.eclipse.edc.spi.result.ServiceFailure;
 import org.eclipse.edc.spi.result.StoreResult;
 import org.eclipse.edc.spi.security.Vault;
-import org.eclipse.edc.transaction.spi.NoopTransactionContext;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatcher;
+import tools.jackson.databind.ObjectMapper;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.edc.identityhub.spi.participantcontext.model.IdentityHubParticipantContext.API_TOKEN_ALIAS;
@@ -61,8 +68,13 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -73,21 +85,28 @@ import static org.mockito.Mockito.when;
 class TransitKeyPairServiceTest {
 
     public static final String PARTICIPANT_ID = "test-participant";
+    private static final String NEW_KEY_ID = "did:example:123#test-kid";
     private final KeyPairResourceStore keyPairResourceStore = mock(i -> StoreResult.success());
     private final Vault vault = mock();
     private final KeyPairObservable observableMock = mock();
     private final ParticipantContextStore participantContextServiceMock = mock();
     private final TransitEngine transitEngine = mock();
-    private final TransitKeyPairService keyPairService = new TransitKeyPairService(keyPairResourceStore, mock(), observableMock, new NoopTransactionContext(), participantContextServiceMock, transitEngine);
+    private final Monitor monitor = mock();
+    private final TrackingTransactionContext transactionContext = new TrackingTransactionContext();
+    private final TransitKeyPairService keyPairService = new TransitKeyPairService(keyPairResourceStore, monitor, observableMock, transactionContext, participantContextServiceMock, transitEngine, Clock.systemUTC());
 
 
     @BeforeEach
     void setup() {
-        when(participantContextServiceMock.query(any(QuerySpec.class)))
-                .thenReturn(StoreResult.success(List.of(ParticipantContext.Builder.newInstance()
+        when(keyPairResourceStore.query(any())).thenReturn(success(List.of()));
+        // no key exists in Transit, unless a test says otherwise
+        when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.failure("not found"));
+        when(transitEngine.deleteKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+        when(participantContextServiceMock.findById(anyString()))
+                .thenReturn(StoreResult.success(ParticipantContext.Builder.newInstance()
                         .participantContextId(PARTICIPANT_ID)
                         .identity("did:example:123")
-                        .property(API_TOKEN_ALIAS, "apitoken-alias").build())));
+                        .property(API_TOKEN_ALIAS, "apitoken-alias").build()));
     }
 
     private TransitKeyDescriptor transitKeyDescriptor() {
@@ -128,10 +147,32 @@ class TransitKeyPairServiceTest {
         }
     }
 
+    private void transitRotates() {
+        when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+        when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success(transitKeyDescriptor()));
+        when(transitEngine.setMinAvailableVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
+        when(transitEngine.setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
+        when(transitEngine.setMinDecryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
+    }
+
+    /**
+     * Lets the observable notify the given listener, so that a test can check which events are emitted, and in which order.
+     */
+    private void notifyListener(KeyPairEventListener listener) {
+        doAnswer(i -> {
+            i.<Consumer<KeyPairEventListener>>getArgument(0).accept(listener);
+            return null;
+        }).when(observableMock).invokeForEach(any());
+    }
+
+    private ArgumentMatcher<QuerySpec> isKeyIdQuery(String keyId) {
+        return query -> query != null && query.getFilterExpression().contains(new Criterion("keyId", "=", keyId));
+    }
+
     private KeyPairResource.Builder createKeyPairResource() {
         return KeyPairResource.Builder.newTokenSigning()
                 .id(UUID.randomUUID().toString())
-                .keyId("test-key-1")
+                .keyId("did:example:123#test-key-1")
                 .privateKeyAlias("private-key-alias")
                 .participantContextId(PARTICIPANT_ID)
                 .serializedPublicKey("this-is-a-pem-string")
@@ -141,7 +182,7 @@ class TransitKeyPairServiceTest {
     @NotNull
     private KeyDescriptor.Builder createKey() {
         return KeyDescriptor.Builder.newInstance()
-                .keyId("test-kid")
+                .keyId(NEW_KEY_ID)
                 .usage(Set.of(PRESENTATION_SIGNING))
                 .privateKeyAlias("private-alias")
                 .publicKeyJwk(null)
@@ -156,6 +197,27 @@ class TransitKeyPairServiceTest {
         } catch (JOSEException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Test
+    void discardKeyMaterial_shouldDeleteTransitKey() {
+        var key = createKey().keyGeneratorParams(Map.of("type", "ed25519")).build();
+
+        keyPairService.discardKeyMaterial(PARTICIPANT_ID, key);
+
+        verify(transitEngine).deleteKey(PARTICIPANT_ID, TransitEngine.keyName(PARTICIPANT_ID, key.getPrivateKeyAlias()));
+        verifyNoMoreInteractions(transitEngine);
+        verifyNoInteractions(keyPairResourceStore, observableMock);
+    }
+
+    @Test
+    void discardKeyMaterial_whenDeletingFails_shouldWarn() {
+        when(transitEngine.deleteKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.failure("vault down"));
+        var key = createKey().build();
+
+        keyPairService.discardKeyMaterial(PARTICIPANT_ID, key);
+
+        verify(monitor).warning(contains(TransitEngine.keyName(PARTICIPANT_ID, key.getPrivateKeyAlias())));
     }
 
     @Nested
@@ -292,6 +354,18 @@ class TransitKeyPairServiceTest {
         }
 
         @Test
+        void activate_whenAlreadyActive_shouldNotActivateAgain() {
+            var keyPair = createKeyPairResource().state(KeyPairState.ACTIVATED).build();
+            when(keyPairResourceStore.query(any())).thenReturn(success(List.of(keyPair)));
+
+            // e.g. a client retrying the request: the key pair must not be added to the DID document a second time
+            assertThat(keyPairService.activate(keyPair.getId())).isSucceeded();
+
+            verify(keyPairResourceStore, never()).update(any());
+            verifyNoInteractions(observableMock);
+        }
+
+        @Test
         void activate_notExists() {
 
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of()));
@@ -323,23 +397,27 @@ class TransitKeyPairServiceTest {
         void revokeKey() {
             var oldKey = createKeyPairResource().build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-            when(transitEngine.getKey(anyString())).thenReturn(Result.success(transitKeyDescriptor()));
-            when(transitEngine.setMinAvailableVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinEncryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinDecryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.success());
+            transitRotates();
+            var listener = mock(KeyPairEventListener.class);
+            notifyListener(listener);
 
             assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isSucceeded();
 
             verify(keyPairResourceStore).update(argThat(kpr -> kpr.getState() == KeyPairState.REVOKED.code()));
             verify(keyPairResourceStore).create(any());
-            verify(transitEngine).rotateKey(anyString());
-            verify(transitEngine).getKey(anyString());
-            verify(transitEngine).setMinAvailableVersion(anyString(), anyInt());
-            verify(transitEngine).setMinEncryptionKeyVersion(anyString(), anyInt());
-            verify(transitEngine).setMinDecryptionKeyVersion(anyString(), anyInt());
+            verify(transitEngine).rotateKey(eq(PARTICIPANT_ID), anyString());
+            verify(transitEngine).getKey(eq(PARTICIPANT_ID), anyString());
+            verify(transitEngine).setMinAvailableVersion(eq(PARTICIPANT_ID), anyString(), anyInt());
+            verify(transitEngine).setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt());
+            verify(transitEngine).setMinDecryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt());
             verify(observableMock).invokeForEach(any());
             verifyNoMoreInteractions(observableMock, transitEngine);
+            // the successor replaces the revoked key in the DID document, so it must be announced as activated as well. It
+            // has the old key ID, so it must be announced after the old key was revoked
+            var inOrder = inOrder(listener);
+            inOrder.verify(listener).revoked(eq(oldKey), isNull());
+            inOrder.verify(listener).added(argThat(kpr -> kpr.getKeyId().equals(oldKey.getKeyId()) && kpr.getState() == KeyPairState.ACTIVATED.code()), any());
+            inOrder.verify(listener).activated(argThat(kpr -> kpr.getKeyId().equals(oldKey.getKeyId())), any());
         }
 
         @Test
@@ -347,22 +425,30 @@ class TransitKeyPairServiceTest {
             var oldKey = createKeyPairResource().build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
             when(keyPairResourceStore.update(any())).thenReturn(StoreResult.generalError("update failed"));
+            transitRotates();
 
-            assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isFailed();
+            assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isFailed().detail().isEqualTo("update failed");
 
-            verify(keyPairResourceStore).update(any());
-            verifyNoMoreInteractions(observableMock, transitEngine);
+            // the successor was written already, and must not stay without the old key being revoked
+            assertThat(transactionContext.isRolledBack(1)).isTrue();
+            // Transit cannot undo the rotation, so the key pairs need to be reconciled manually
+            verify(monitor).severe(contains("could not be updated"));
+            verifyNoInteractions(observableMock);
         }
 
         @Test
         void revokeKey_whenRotateFails_shouldFail() {
             var oldKey = createKeyPairResource().build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.failure("rotate failed"));
+            when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.failure("rotate failed"));
 
             assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isFailed();
 
-            verify(transitEngine).rotateKey(anyString());
+            verify(transitEngine).rotateKey(eq(PARTICIPANT_ID), anyString());
+            // nothing was changed, so the old key stays usable
+            verify(keyPairResourceStore, never()).update(any());
+            verify(keyPairResourceStore, never()).create(any());
+            verify(monitor, never()).severe(anyString());
             verifyNoMoreInteractions(observableMock);
         }
 
@@ -370,13 +456,17 @@ class TransitKeyPairServiceTest {
         void revokeKey_whenGetKeyFails_shouldFail() {
             var oldKey = createKeyPairResource().build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-            when(transitEngine.getKey(anyString())).thenReturn(Result.failure("getKey failed"));
+            when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+            when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.failure("getKey failed"));
 
             assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isFailed();
 
-            verify(transitEngine).rotateKey(anyString());
-            verify(transitEngine).getKey(anyString());
+            verify(transitEngine).rotateKey(eq(PARTICIPANT_ID), anyString());
+            verify(transitEngine).getKey(eq(PARTICIPANT_ID), anyString());
+            // the key was rotated in Transit already, but the key pairs are not written
+            verify(keyPairResourceStore, never()).update(any());
+            verify(keyPairResourceStore, never()).create(any());
+            verify(monitor).severe(contains("could not be updated"));
             verifyNoMoreInteractions(observableMock);
         }
 
@@ -384,15 +474,19 @@ class TransitKeyPairServiceTest {
         void revokeKey_whenSetMinAvailableVersionFails_shouldFail() {
             var oldKey = createKeyPairResource().build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-            when(transitEngine.getKey(anyString())).thenReturn(Result.success(transitKeyDescriptor()));
-            when(transitEngine.setMinEncryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinDecryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinAvailableVersion(anyString(), anyInt())).thenReturn(Result.failure("setMinAvailable failed"));
+            when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+            when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success(transitKeyDescriptor()));
+            when(transitEngine.setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
+            when(transitEngine.setMinDecryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
+            when(transitEngine.setMinAvailableVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.failure("setMinAvailable failed"));
 
             assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isFailed();
 
-            verify(transitEngine).setMinAvailableVersion(anyString(), anyInt());
+            verify(transitEngine).setMinAvailableVersion(eq(PARTICIPANT_ID), anyString(), anyInt());
+            // the key was rotated in Transit already, but the key pairs are not written
+            verify(keyPairResourceStore, never()).update(any());
+            verify(keyPairResourceStore, never()).create(any());
+            verify(monitor).severe(contains("could not be updated"));
             verifyNoMoreInteractions(observableMock);
         }
 
@@ -400,14 +494,18 @@ class TransitKeyPairServiceTest {
         void revokeKey_whenSetMinEncryptionVersionFails_shouldFail() {
             var oldKey = createKeyPairResource().build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-            when(transitEngine.getKey(anyString())).thenReturn(Result.success(transitKeyDescriptor()));
-            when(transitEngine.setMinAvailableVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinEncryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.failure("setMinEncryption failed"));
+            when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+            when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success(transitKeyDescriptor()));
+            when(transitEngine.setMinAvailableVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
+            when(transitEngine.setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.failure("setMinEncryption failed"));
 
             assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isFailed();
 
-            verify(transitEngine).setMinEncryptionKeyVersion(anyString(), anyInt());
+            verify(transitEngine).setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt());
+            // the key was rotated in Transit already, but the key pairs are not written
+            verify(keyPairResourceStore, never()).update(any());
+            verify(keyPairResourceStore, never()).create(any());
+            verify(monitor).severe(contains("could not be updated"));
             verifyNoMoreInteractions(observableMock);
         }
 
@@ -415,15 +513,19 @@ class TransitKeyPairServiceTest {
         void revokeKey_whenSetMinDecryptionVersionFails_shouldFail() {
             var oldKey = createKeyPairResource().build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-            when(transitEngine.getKey(anyString())).thenReturn(Result.success(transitKeyDescriptor()));
-            when(transitEngine.setMinAvailableVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinEncryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinDecryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.failure("setMinDecryption failed"));
+            when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+            when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success(transitKeyDescriptor()));
+            when(transitEngine.setMinAvailableVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
+            when(transitEngine.setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
+            when(transitEngine.setMinDecryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.failure("setMinDecryption failed"));
 
             assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isFailed();
 
-            verify(transitEngine).setMinDecryptionKeyVersion(anyString(), anyInt());
+            verify(transitEngine).setMinDecryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt());
+            // the key was rotated in Transit already, but the key pairs are not written
+            verify(keyPairResourceStore, never()).update(any());
+            verify(keyPairResourceStore, never()).create(any());
+            verify(monitor).severe(contains("could not be updated"));
             verifyNoMoreInteractions(observableMock);
         }
 
@@ -431,16 +533,18 @@ class TransitKeyPairServiceTest {
         void revokeKey_whenStoreCreateFails_shouldFail() {
             var oldKey = createKeyPairResource().build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
+            when(keyPairResourceStore.update(any())).thenReturn(StoreResult.success());
             when(keyPairResourceStore.create(any())).thenReturn(StoreResult.generalError("create failed"));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-            when(transitEngine.getKey(anyString())).thenReturn(Result.success(transitKeyDescriptor()));
-            when(transitEngine.setMinAvailableVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinEncryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.success());
-            when(transitEngine.setMinDecryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.success());
+            transitRotates();
 
             assertThat(keyPairService.revokeKey(oldKey.getId(), null)).isFailed();
 
-            verify(keyPairResourceStore).create(any());
+            // the old key pair is written first, because the successor keeps its key ID, and the write is rolled back
+            var inOrder = inOrder(keyPairResourceStore);
+            inOrder.verify(keyPairResourceStore).update(any());
+            inOrder.verify(keyPairResourceStore).create(any());
+            assertThat(transactionContext.isRolledBack(1)).isTrue();
+            verify(monitor).severe(contains("could not be updated"));
             verifyNoMoreInteractions(observableMock);
         }
     }
@@ -460,23 +564,53 @@ class TransitKeyPairServiceTest {
                     null))
                     .allSatisfy(kd -> {
                         when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
+                        // no other key pair uses the key ID of the successor
+                        when(keyPairResourceStore.query(argThat(isKeyIdQuery(NEW_KEY_ID)))).thenReturn(success(List.of()));
                         when(keyPairResourceStore.create(any())).thenReturn(success());
-                        when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-                        when(transitEngine.getKey(anyString())).thenReturn(Result.success(transitKeyDescriptor()));
-                        when(transitEngine.setMinEncryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.success());
+                        when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+                        when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success(transitKeyDescriptor()));
+                        when(transitEngine.setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.success());
 
                         assertThat(keyPairService.rotateKeyPair(oldId, kd, Duration.ofDays(100).toMillis())).isSucceeded();
 
-                        verify(keyPairResourceStore).query(any());
+                        // the old key is looked up, and the key ID of a successor described by the caller is checked
+                        verify(keyPairResourceStore, times(kd == null ? 1 : 2)).query(any());
                         verify(keyPairResourceStore).update(argThat(kpr -> kpr.getId().equals(oldId)));
                         verify(keyPairResourceStore).create(any());
-                        verify(transitEngine).rotateKey(anyString());
-                        verify(transitEngine).getKey(anyString());
-                        verify(transitEngine).setMinEncryptionKeyVersion(anyString(), anyInt());
+                        verify(transitEngine).rotateKey(eq(PARTICIPANT_ID), anyString());
+                        verify(transitEngine).getKey(eq(PARTICIPANT_ID), anyString());
+                        verify(transitEngine).setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt());
                         verify(observableMock, times(1)).invokeForEach(any()); // 1 for rotate
                         verifyNoMoreInteractions(keyPairResourceStore, observableMock, transitEngine);
                         reset(keyPairResourceStore, observableMock, transitEngine);
                     });
+        }
+
+        @Test
+        void rotateKeyPair_whenSuccessorReusesKeyId_shouldFailWithoutRotating() {
+            var oldId = "old-id";
+            var oldKey = createKeyPairResource().id(oldId).keyId(NEW_KEY_ID).state(KeyPairState.ACTIVATED).build();
+            // the store finds the old key both by its ID and by its key ID
+            when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
+
+            // a rotated key stays in the DID document, so its successor cannot use the same key ID
+            assertThat(keyPairService.rotateKeyPair(oldId, createKey().build(), Duration.ofDays(100).toMillis())).isFailed()
+                    .extracting(ServiceFailure::getReason).isEqualTo(ServiceFailure.Reason.CONFLICT);
+            verifyNoInteractions(transitEngine, observableMock);
+            verify(keyPairResourceStore, never()).update(any());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "test-kid", "#test-kid", "did:example:other#test-kid" })
+        void rotateKeyPair_whenSuccessorKeyIdIsNotDidUrlOfParticipant_shouldFailWithoutRotating(String keyId) {
+            var oldId = "old-id";
+            var oldKey = createKeyPairResource().id(oldId).state(KeyPairState.ACTIVATED).build();
+            when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
+
+            assertThat(keyPairService.rotateKeyPair(oldId, createKey().keyId(keyId).build(), Duration.ofDays(100).toMillis())).isFailed()
+                    .extracting(ServiceFailure::getReason).isEqualTo(ServiceFailure.Reason.BAD_REQUEST);
+            verifyNoInteractions(transitEngine, observableMock);
+            verify(keyPairResourceStore, never()).update(any());
         }
 
         @Test
@@ -499,11 +633,14 @@ class TransitKeyPairServiceTest {
             var oldKey = createKeyPairResource().id(oldId).build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
             when(keyPairResourceStore.update(any())).thenReturn(StoreResult.generalError("update failed"));
+            transitRotates();
 
-            assertThat(keyPairService.rotateKeyPair(oldId, null, Duration.ofDays(100).toMillis())).isFailed();
+            assertThat(keyPairService.rotateKeyPair(oldId, null, Duration.ofDays(100).toMillis())).isFailed().detail().isEqualTo("update failed");
 
-            verify(keyPairResourceStore).update(any());
-            verifyNoMoreInteractions(observableMock, transitEngine);
+            // the successor was written already, and must not stay without the old key being rotated
+            assertThat(transactionContext.isRolledBack(1)).isTrue();
+            verify(monitor).severe(contains("could not be updated"));
+            verifyNoInteractions(observableMock);
         }
 
         @Test
@@ -511,11 +648,15 @@ class TransitKeyPairServiceTest {
             var oldId = "old-id";
             var oldKey = createKeyPairResource().id(oldId).build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.failure("rotate failed"));
+            when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.failure("rotate failed"));
 
             assertThat(keyPairService.rotateKeyPair(oldId, null, Duration.ofDays(100).toMillis())).isFailed();
 
-            verify(transitEngine).rotateKey(anyString());
+            verify(transitEngine).rotateKey(eq(PARTICIPANT_ID), anyString());
+            // nothing was changed, so the old key stays usable
+            verify(keyPairResourceStore, never()).update(any());
+            verify(keyPairResourceStore, never()).create(any());
+            verify(monitor, never()).severe(anyString());
             verifyNoMoreInteractions(observableMock);
         }
 
@@ -524,13 +665,17 @@ class TransitKeyPairServiceTest {
             var oldId = "old-id";
             var oldKey = createKeyPairResource().id(oldId).build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-            when(transitEngine.getKey(anyString())).thenReturn(Result.failure("getKey failed"));
+            when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+            when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.failure("getKey failed"));
 
             assertThat(keyPairService.rotateKeyPair(oldId, null, Duration.ofDays(100).toMillis())).isFailed();
 
-            verify(transitEngine).rotateKey(anyString());
-            verify(transitEngine).getKey(anyString());
+            verify(transitEngine).rotateKey(eq(PARTICIPANT_ID), anyString());
+            verify(transitEngine).getKey(eq(PARTICIPANT_ID), anyString());
+            // the key was rotated in Transit already, but the key pairs are not written
+            verify(keyPairResourceStore, never()).update(any());
+            verify(keyPairResourceStore, never()).create(any());
+            verify(monitor).severe(contains("could not be updated"));
             verifyNoMoreInteractions(observableMock);
         }
 
@@ -539,13 +684,17 @@ class TransitKeyPairServiceTest {
             var oldId = "old-id";
             var oldKey = createKeyPairResource().id(oldId).build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(oldKey)));
-            when(transitEngine.rotateKey(anyString())).thenReturn(Result.success());
-            when(transitEngine.getKey(anyString())).thenReturn(Result.success(transitKeyDescriptor()));
-            when(transitEngine.setMinEncryptionKeyVersion(anyString(), anyInt())).thenReturn(Result.failure("setMinEncryption failed"));
+            when(transitEngine.rotateKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
+            when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success(transitKeyDescriptor()));
+            when(transitEngine.setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt())).thenReturn(Result.failure("setMinEncryption failed"));
 
             assertThat(keyPairService.rotateKeyPair(oldId, null, Duration.ofDays(100).toMillis())).isFailed();
 
-            verify(transitEngine).setMinEncryptionKeyVersion(anyString(), anyInt());
+            verify(transitEngine).setMinEncryptionKeyVersion(eq(PARTICIPANT_ID), anyString(), anyInt());
+            // the key was rotated in Transit already, but the key pairs are not written
+            verify(keyPairResourceStore, never()).update(any());
+            verify(keyPairResourceStore, never()).create(any());
+            verify(monitor).severe(contains("could not be updated"));
             verifyNoMoreInteractions(observableMock);
         }
     }
@@ -566,10 +715,22 @@ class TransitKeyPairServiceTest {
         }
 
         @ParameterizedTest
+        @ValueSource(strings = { "sign_1", "_", "key_" })
+        void addKeyPair_whenAliasContainsSeparator_shouldFailWithoutGeneratingKey(String alias) {
+            // the alias is the last segment of the Transit key name, so it must not contain the separator
+            var key = createKey().publicKeyJwk(null).publicKeyPem(null).privateKeyAlias(alias).keyGeneratorParams(Map.of("type", "ed25519")).build();
+
+            assertThat(keyPairService.addKeyPair(PARTICIPANT_ID, key, true)).isFailed()
+                    .extracting(ServiceFailure::getReason).isEqualTo(ServiceFailure.Reason.BAD_REQUEST);
+
+            verifyNoInteractions(keyPairResourceStore, transitEngine, observableMock);
+        }
+
+        @ParameterizedTest
         @ValueSource(strings = { "ed25519", "ecdsa-p256", "rsa-4096" })
         void addKeyPair_shouldGenerate_storesInTransit(String keyType) {
             when(keyPairResourceStore.create(any())).thenReturn(success());
-            when(transitEngine.generateKey(any(), eq(keyType))).thenReturn(Result.success(transitKeyDescriptor()));
+            when(transitEngine.generateKey(eq(PARTICIPANT_ID), any(), eq(keyType))).thenReturn(Result.success(transitKeyDescriptor()));
 
             var key = createKey().publicKeyJwk(null).publicKeyPem(null).keyGeneratorParams(Map.of(
                     "type", keyType
@@ -580,8 +741,10 @@ class TransitKeyPairServiceTest {
             verify(keyPairResourceStore).create(argThat(kpr -> kpr.isDefaultPair() &&
                     kpr.getParticipantContextId().equals(PARTICIPANT_ID) &&
                     kpr.getState() == KeyPairState.ACTIVATED.code()));
+            // the key ID of the new key is checked to not be in use already
+            verify(keyPairResourceStore).query(argThat(isKeyIdQuery(key.getKeyId())));
             // new key is set to active - expect an update in the DB
-            verify(transitEngine).generateKey(anyString(), eq(keyType));
+            verify(transitEngine).generateKey(eq(PARTICIPANT_ID), anyString(), eq(keyType));
             verify(observableMock, times(1)).invokeForEach(any());
             verifyNoMoreInteractions(keyPairResourceStore, vault, observableMock);
         }
@@ -592,7 +755,7 @@ class TransitKeyPairServiceTest {
             // "lR5RKw+..." decodes to 32 bytes whose first two bytes look like a valid ASN.1 tag+length,
             // causing SubjectPublicKeyInfo.getInstance() to throw an exception. We still need to handle this properly
             when(keyPairResourceStore.create(any())).thenReturn(success());
-            when(transitEngine.generateKey(any(), any())).thenReturn(Result.success(transitKeyDescriptorWith(publicKey)));
+            when(transitEngine.generateKey(eq(PARTICIPANT_ID), any(), any())).thenReturn(Result.success(transitKeyDescriptorWith(publicKey)));
 
             var key = createKey().publicKeyJwk(null).publicKeyPem(null).build();
 
@@ -602,10 +765,64 @@ class TransitKeyPairServiceTest {
         }
 
         @Test
+        void addKeyPair_whenKeyIdInUse_shouldFailWithoutGeneratingKey() {
+            var key = createKey().publicKeyJwk(null).publicKeyPem(null).build();
+            var existingKey = createKeyPairResource().keyId(key.getKeyId()).state(KeyPairState.ACTIVATED).build();
+            when(keyPairResourceStore.query(any())).thenReturn(success(List.of(existingKey)));
+
+            // the key ID identifies the verification method in the DID document, which must be unique
+            assertThat(keyPairService.addKeyPair(PARTICIPANT_ID, key, true)).isFailed()
+                    .extracting(ServiceFailure::getReason).isEqualTo(ServiceFailure.Reason.CONFLICT);
+            verifyNoInteractions(transitEngine, observableMock);
+            verify(keyPairResourceStore, never()).create(any());
+        }
+
+        // the key ID becomes the id of the verification method and the kid of signed tokens, which must be a DID URL of the participant
+        @ParameterizedTest
+        @ValueSource(strings = { "test-kid", "#test-kid", "did:example:123#", "did:example:other#test-kid" })
+        void addKeyPair_whenKeyIdIsNotDidUrlOfParticipant_shouldFailWithoutGeneratingKey(String keyId) {
+            var key = createKey().keyId(keyId).publicKeyJwk(null).publicKeyPem(null).build();
+
+            assertThat(keyPairService.addKeyPair(PARTICIPANT_ID, key, true)).isFailed()
+                    .extracting(ServiceFailure::getReason).isEqualTo(ServiceFailure.Reason.BAD_REQUEST);
+            verifyNoInteractions(transitEngine, observableMock);
+            verify(keyPairResourceStore, never()).create(any());
+        }
+
+        @Test
+        void addKeyPair_whenTransitKeyExists_shouldFailWithoutTakingItOver() {
+            // e.g. the key of another key pair, which would then share its key material
+            when(transitEngine.getKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success(transitKeyDescriptor()));
+            var key = createKey().publicKeyJwk(null).publicKeyPem(null).build();
+
+            assertThat(keyPairService.addKeyPair(PARTICIPANT_ID, key, true)).isFailed()
+                    .extracting(ServiceFailure::getReason).isEqualTo(ServiceFailure.Reason.CONFLICT);
+            verify(transitEngine, never()).generateKey(anyString(), anyString(), anyString());
+            verify(keyPairResourceStore, never()).create(any());
+            verifyNoInteractions(observableMock);
+        }
+
+        @Test
+        void addKeyPair_whenCreateFails_shouldDeleteTransitKey() {
+            when(transitEngine.generateKey(eq(PARTICIPANT_ID), anyString(), anyString())).thenReturn(Result.success(transitKeyDescriptor()));
+            when(keyPairResourceStore.create(any())).thenReturn(StoreResult.alreadyExists("key pair exists"));
+            var key = createKey().publicKeyJwk(null).publicKeyPem(null).build();
+
+            assertThat(keyPairService.addKeyPair(PARTICIPANT_ID, key, true)).isFailed().detail().isEqualTo("key pair exists");
+
+            var inOrder = inOrder(transitEngine, keyPairResourceStore);
+            inOrder.verify(transitEngine).generateKey(eq(PARTICIPANT_ID), anyString(), anyString());
+            inOrder.verify(keyPairResourceStore).create(any());
+            inOrder.verify(transitEngine).deleteKey(PARTICIPANT_ID, TransitEngine.keyName(PARTICIPANT_ID, key.getPrivateKeyAlias()));
+            verifyNoInteractions(observableMock);
+        }
+
+        @Test
         void addKeyPair_participantNotFound() {
-            when(participantContextServiceMock.query(any(QuerySpec.class))).thenReturn(StoreResult.success(List.of()));
+            when(participantContextServiceMock.findById(anyString()))
+                    .thenReturn(StoreResult.notFound("A ParticipantContext with ID '%s' does not exist.".formatted(PARTICIPANT_ID)));
             assertThat(keyPairService.addKeyPair(PARTICIPANT_ID, createKey().build(), false)).isFailed()
-                    .detail().isEqualTo("No ParticipantContext with ID '%s' was found.".formatted(PARTICIPANT_ID));
+                    .detail().isEqualTo("A ParticipantContext with ID '%s' does not exist.".formatted(PARTICIPANT_ID));
         }
 
         @Test
@@ -616,7 +833,7 @@ class TransitKeyPairServiceTest {
                     .property(API_TOKEN_ALIAS, "apitoken-alias")
                     .state(ParticipantContextState.DEACTIVATED)
                     .build();
-            when(participantContextServiceMock.query(any(QuerySpec.class))).thenReturn(StoreResult.success(List.of(pc)));
+            when(participantContextServiceMock.findById(anyString())).thenReturn(StoreResult.success(pc));
 
             assertThat(keyPairService.addKeyPair(PARTICIPANT_ID, createKey().build(), false))
                     .isFailed()
@@ -633,14 +850,14 @@ class TransitKeyPairServiceTest {
             var kp1 = createKeyPairResource().id("kp-1").privateKeyAlias("alias-1").build();
             var kp2 = createKeyPairResource().id("kp-2").privateKeyAlias("alias-2").build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(kp1, kp2)));
-            when(transitEngine.deleteKey(anyString())).thenReturn(Result.success());
+            when(transitEngine.deleteKey(eq(PARTICIPANT_ID), anyString())).thenReturn(Result.success());
 
             keyPairService.on(deletedEvent());
 
             verify(keyPairResourceStore).deleteById("kp-1");
             verify(keyPairResourceStore).deleteById("kp-2");
-            verify(transitEngine).deleteKey("alias-1");
-            verify(transitEngine).deleteKey("alias-2");
+            verify(transitEngine).deleteKey(PARTICIPANT_ID, "alias-1");
+            verify(transitEngine).deleteKey(PARTICIPANT_ID, "alias-2");
         }
 
         @Test
@@ -670,15 +887,15 @@ class TransitKeyPairServiceTest {
             var kp1 = createKeyPairResource().id("kp-1").privateKeyAlias("alias-1").build();
             var kp2 = createKeyPairResource().id("kp-2").privateKeyAlias("alias-2").build();
             when(keyPairResourceStore.query(any())).thenReturn(success(List.of(kp1, kp2)));
-            when(transitEngine.deleteKey("alias-1")).thenReturn(Result.failure("vault error"));
-            when(transitEngine.deleteKey("alias-2")).thenReturn(Result.success());
+            when(transitEngine.deleteKey(PARTICIPANT_ID, "alias-1")).thenReturn(Result.failure("vault error"));
+            when(transitEngine.deleteKey(PARTICIPANT_ID, "alias-2")).thenReturn(Result.success());
 
             keyPairService.on(deletedEvent());
 
             verify(keyPairResourceStore).deleteById("kp-1");
             verify(keyPairResourceStore).deleteById("kp-2");
-            verify(transitEngine).deleteKey("alias-1");
-            verify(transitEngine).deleteKey("alias-2");
+            verify(transitEngine).deleteKey(PARTICIPANT_ID, "alias-1");
+            verify(transitEngine).deleteKey(PARTICIPANT_ID, "alias-2");
             verifyNoMoreInteractions(transitEngine);
         }
 

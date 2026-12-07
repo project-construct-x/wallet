@@ -20,7 +20,12 @@ import org.eclipse.edc.sql.translation.SqlOperatorTranslator;
 import org.eclipse.edc.sql.translation.SqlQueryStatement;
 
 import static java.lang.String.format;
+import static org.eclipse.edc.sql.statement.SqlExecuteStatement.equalTo;
 
+/**
+ * Builds the SQL templates of the {@link StsClientStatements} from its table and column names. The insert uses
+ * {@code ON CONFLICT DO NOTHING}. Queries are translated with the {@link StsClientMapping}.
+ */
 public class BaseSqlDialectStatements implements StsClientStatements {
 
     protected final SqlOperatorTranslator operatorTranslator;
@@ -46,7 +51,7 @@ public class BaseSqlDialectStatements implements StsClientStatements {
 
     @Override
     public String getInsertTemplate() {
-        return executeStatement()
+        var insert = executeStatement()
                 .column(getIdColumn())
                 .column(getNameColumn())
                 .column(getClientIdColumn())
@@ -55,20 +60,22 @@ public class BaseSqlDialectStatements implements StsClientStatements {
                 .column(getCreatedAtColumn())
                 .column(getParticipantContextIdColumn())
                 .insertInto(getStsClientTable());
+        // a row that conflicts with an existing one is not inserted. Unlike a failed statement, this does not abort the
+        // surrounding transaction
+        return insert.replaceFirst(";\\s*$", "") + " ON CONFLICT DO NOTHING;";
     }
 
 
     @Override
     public String getUpdateTemplate() {
+        // the owner of an STS account never changes, so an account of another participant context is not updated
         return executeStatement()
-                .column(getIdColumn())
                 .column(getNameColumn())
                 .column(getClientIdColumn())
                 .column(getDidColumn())
                 .column(getSecretAliasColumn())
                 .column(getCreatedAtColumn())
-                .column(getParticipantContextIdColumn())
-                .update(getStsClientTable(), getIdColumn());
+                .update(getStsClientTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
 
     }
 

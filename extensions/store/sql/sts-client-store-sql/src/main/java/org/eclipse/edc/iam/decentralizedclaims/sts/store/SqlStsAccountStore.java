@@ -14,7 +14,6 @@
 
 package org.eclipse.edc.iam.decentralizedclaims.sts.store;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.edc.iam.decentralizedclaims.sts.spi.model.StsAccount;
 import org.eclipse.edc.iam.decentralizedclaims.sts.spi.store.StsAccountStore;
 import org.eclipse.edc.iam.decentralizedclaims.sts.store.schema.StsClientStatements;
@@ -26,22 +25,29 @@ import org.eclipse.edc.sql.store.AbstractSqlStore;
 import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 import org.jetbrains.annotations.NotNull;
+import tools.jackson.databind.ObjectMapper;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Objects;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static java.lang.String.format;
 
+/**
+ * SQL-backed {@link StsAccountStore}. Table and column names are taken from the {@link StsClientStatements}. Creating an
+ * account whose ID or client ID is taken, or that otherwise conflicts with an existing row, yields an already-exists
+ * result.
+ */
 public class SqlStsAccountStore extends AbstractSqlStore implements StsAccountStore {
 
     private final StsClientStatements statements;
 
     public SqlStsAccountStore(DataSourceRegistry dataSourceRegistry, String dataSourceName, TransactionContext transactionContext,
-                              ObjectMapper objectMapper, StsClientStatements statements, QueryExecutor queryExecutor) {
-        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapper, queryExecutor);
+                              Supplier<ObjectMapper> objectMapperSupplier, StsClientStatements statements, QueryExecutor queryExecutor) {
+        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapperSupplier, queryExecutor);
         this.statements = statements;
     }
 
@@ -49,12 +55,11 @@ public class SqlStsAccountStore extends AbstractSqlStore implements StsAccountSt
     public StoreResult<StsAccount> create(StsAccount client) {
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findById(connection, client.getId()) != null) {
-                    var msg = format(CLIENT_EXISTS_TEMPLATE, client.getId());
-                    return StoreResult.alreadyExists(msg);
+                if (findById(connection, client.getId()) != null || findByClientIdId(connection, client.getClientId()) != null) {
+                    return StoreResult.alreadyExists(alreadyExistsMessage(client));
                 }
 
-                queryExecutor.execute(connection, statements.getInsertTemplate(),
+                var inserted = queryExecutor.execute(connection, statements.getInsertTemplate(),
                         client.getId(),
                         client.getName(),
                         client.getClientId(),
@@ -63,6 +68,9 @@ public class SqlStsAccountStore extends AbstractSqlStore implements StsAccountSt
                         client.getCreatedAt(),
                         client.getParticipantContextId()
                 );
+                if (inserted == 0) {
+                    return StoreResult.alreadyExists(alreadyExistsMessage(client));
+                }
 
                 return StoreResult.success(client);
             } catch (Exception e) {
@@ -75,12 +83,9 @@ public class SqlStsAccountStore extends AbstractSqlStore implements StsAccountSt
     public StoreResult<Void> update(StsAccount stsAccount) {
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findById(connection, stsAccount.getId()) != null) {
-                    updateInternal(connection, stsAccount);
-                    return StoreResult.success();
-                } else {
-                    return StoreResult.notFound(format(CLIENT_NOT_FOUND_BY_ID_TEMPLATE, stsAccount.getId()));
-                }
+                return updateInternal(connection, stsAccount) == 0
+                        ? StoreResult.notFound(format(CLIENT_NOT_FOUND_BY_ID_TEMPLATE, stsAccount.getId()))
+                        : StoreResult.success();
             } catch (Exception e) {
                 throw new EdcPersistenceException(e.getMessage(), e);
             }
@@ -149,9 +154,8 @@ public class SqlStsAccountStore extends AbstractSqlStore implements StsAccountSt
         });
     }
 
-    private void updateInternal(Connection connection, StsAccount stsAccount) {
-        queryExecutor.execute(connection, statements.getUpdateTemplate(),
-                stsAccount.getId(),
+    private int updateInternal(Connection connection, StsAccount stsAccount) {
+        return queryExecutor.execute(connection, statements.getUpdateTemplate(),
                 stsAccount.getName(),
                 stsAccount.getClientId(),
                 stsAccount.getDid(),
@@ -159,6 +163,10 @@ public class SqlStsAccountStore extends AbstractSqlStore implements StsAccountSt
                 stsAccount.getCreatedAt(),
                 stsAccount.getParticipantContextId(),
                 stsAccount.getId());
+    }
+
+    private String alreadyExistsMessage(StsAccount client) {
+        return "An STS account with ID '%s' or client ID '%s' already exists.".formatted(client.getId(), client.getClientId());
     }
 
     private StsAccount findById(Connection connection, String id) {

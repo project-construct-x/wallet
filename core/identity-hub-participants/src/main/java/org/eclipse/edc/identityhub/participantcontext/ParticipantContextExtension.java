@@ -24,6 +24,7 @@ import org.eclipse.edc.runtime.metamodel.annotation.Extension;
 import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Provider;
 import org.eclipse.edc.spi.event.EventRouter;
+import org.eclipse.edc.spi.monitor.Monitor;
 import org.eclipse.edc.spi.security.Vault;
 import org.eclipse.edc.spi.system.ServiceExtension;
 import org.eclipse.edc.spi.telemetry.Telemetry;
@@ -33,6 +34,10 @@ import java.time.Clock;
 
 import static org.eclipse.edc.identityhub.participantcontext.ParticipantContextExtension.NAME;
 
+/**
+ * Provides the {@link IdentityHubParticipantContextService} and the {@link ParticipantContextObservable}. Participant
+ * context changes are published as events on the {@link EventRouter}.
+ */
 @Extension(NAME)
 public class ParticipantContextExtension implements ServiceExtension {
     public static final String NAME = "ParticipantContext Extension";
@@ -58,6 +63,8 @@ public class ParticipantContextExtension implements ServiceExtension {
     private ParticipantContextConfigService configService;
     @Inject
     private Telemetry telemetry;
+    @Inject
+    private Monitor monitor;
 
     @Override
     public String name() {
@@ -66,7 +73,7 @@ public class ParticipantContextExtension implements ServiceExtension {
 
     @Provider
     public IdentityHubParticipantContextService createParticipantService() {
-        return new IdentityHubParticipantContextServiceImpl(participantContextStore, didResourceStore, vault, transactionContext, participantContextObservable(), stsAccountProvisioner, configService);
+        return new IdentityHubParticipantContextServiceImpl(participantContextStore, didResourceStore, vault, transactionContext, participantContextObservable(), stsAccountProvisioner, configService, monitor);
     }
 
     @Provider

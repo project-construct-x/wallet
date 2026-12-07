@@ -14,8 +14,6 @@
 
 package org.eclipse.edc.identityhub.protocols.dcp.transform.to;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
 import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
 import jakarta.json.JsonValue;
@@ -23,22 +21,29 @@ import org.eclipse.edc.iam.verifiablecredentials.spi.model.presentationdefinitio
 import org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject;
 import org.eclipse.edc.jsonld.spi.JsonLdKeywords;
 import org.eclipse.edc.jsonld.spi.JsonLdNamespace;
-import org.eclipse.edc.jsonld.spi.transformer.AbstractNamespaceAwareJsonLdTransformer;
+import org.eclipse.edc.jsonld.spi.transformer.NamespacedJsonLdToModelTransformer;
 import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.transform.spi.TransformerContext;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
 
 import java.util.Optional;
 
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.Builder;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_BINDING_METHODS_TERM;
+import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_CREDENTIAL_SCHEMA_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_CREDENTIAL_TYPE_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_ISSUANCE_POLICY_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_OFFER_REASON_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_PROFILE_TERM;
 
-public class JsonObjectToCredentialObjectTransformer extends AbstractNamespaceAwareJsonLdTransformer<JsonObject, CredentialObject> {
+/**
+ * Transforms an expanded JSON-LD {@code CredentialObject} into a {@link CredentialObject}. Apart from the {@code @id},
+ * properties are only read if present. The issuance policy is read from a {@code @json} literal.
+ */
+public class JsonObjectToCredentialObjectTransformer extends NamespacedJsonLdToModelTransformer<JsonObject, CredentialObject> {
 
     private final TypeManager typeManager;
     private final String typeContext;
@@ -69,6 +74,10 @@ public class JsonObjectToCredentialObjectTransformer extends AbstractNamespaceAw
                 .map(credentialType -> transformString(credentialType, transformerContext))
                 .ifPresent(credentialObject::credentialType);
 
+        Optional.ofNullable(jsonObject.get(forNamespace(CREDENTIAL_OBJECT_CREDENTIAL_SCHEMA_TERM)))
+                .map(credentialSchema -> transformString(credentialSchema, transformerContext))
+                .ifPresent(credentialObject::credentialSchema);
+
         Optional.ofNullable(jsonObject.get(forNamespace(CREDENTIAL_OBJECT_PROFILE_TERM)))
                 .ifPresent(credentialType -> transformArrayOrObject(credentialType, Object.class, (obj) -> credentialObject.profile(obj.toString()), transformerContext));
 
@@ -85,7 +94,7 @@ public class JsonObjectToCredentialObjectTransformer extends AbstractNamespaceAw
         try {
             return typeManager.getMapper(typeContext).readValue(rawJson.toString(), new TypeReference<>() {
             });
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             context.reportProblem("Error reading JSON literal: %s".formatted(e.getMessage()));
             return null;
         }

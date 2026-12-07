@@ -40,9 +40,15 @@ import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantResource.filterByParticipantContextId;
 import static org.eclipse.edc.web.spi.exception.ServiceResultHandler.exceptionMapper;
 
+/**
+ * Serves the {@link IssuerAttestationAdminApi} under {@code /v1/participants/{participantContextId}/attestations}. The
+ * endpoints require the {@code issuer-admin-api:attestations:read} or {@code issuer-admin-api:attestations:write}
+ * scope, and access to the attestation definitions of that participant context is authorized by the
+ * {@link AuthorizationService}.
+ */
 @Consumes(APPLICATION_JSON)
 @Produces(APPLICATION_JSON)
-@Path(Versions.UNSTABLE + "/participants/{participantContextId}/attestations")
+@Path(Versions.STABLE + "/participants/{participantContextId}/attestations")
 public class IssuerAttestationAdminApiController implements IssuerAttestationAdminApi {
 
     private final AuthorizationService authorizationService;
@@ -61,7 +67,7 @@ public class IssuerAttestationAdminApiController implements IssuerAttestationAdm
 
         return authorizationService.authorize(securityContext, participantContextId, participantContextId, IdentityHubParticipantContext.class)
                 .compose(u -> attestationDefinitionService.createAttestation(createAttestationDefinition(participantContextId, attestationRequest)))
-                .map(u -> Response.created(URI.create(Versions.UNSTABLE + "/participants/%s/attestations/%s".formatted(participantContextId, attestationRequest.id()))).build())
+                .map(u -> Response.created(URI.create(Versions.STABLE + "/participants/%s/attestations/%s".formatted(participantContextId, attestationRequest.id()))).build())
                 .orElseThrow(AuthorizationResultHandler.exceptionMapper(AttestationDefinition.class));
     }
 
@@ -71,7 +77,7 @@ public class IssuerAttestationAdminApiController implements IssuerAttestationAdm
     @Override
     public void deleteAttestationDefinition(@PathParam("participantContextId") String participantContextId, @PathParam("attestationDefinitionId") String attestationDefinitionId, @Context SecurityContext context) {
         authorizationService.authorize(context, participantContextId, attestationDefinitionId, AttestationDefinition.class)
-                .compose(u -> attestationDefinitionService.deleteAttestation(attestationDefinitionId))
+                .compose(u -> attestationDefinitionService.deleteAttestation(participantContextId, attestationDefinitionId))
                 .orElseThrow(exceptionMapper(AttestationDefinition.class, attestationDefinitionId));
     }
 
@@ -97,6 +103,7 @@ public class IssuerAttestationAdminApiController implements IssuerAttestationAdm
                 .attestationType(attestationRequest.attestationType())
                 .id(attestationRequest.id())
                 .configuration(attestationRequest.configuration())
+                .privateProperties(attestationRequest.privateProperties())
                 .build();
     }
 }

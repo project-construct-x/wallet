@@ -47,6 +47,9 @@
         "credentialType": {
           "@id": "dcp:credentialType"
         },
+        "credentialSchema": {
+          "@id": "dcp:credentialSchema"
+        },
         "offerReason": {
           "@id": "dcp:offerReason",
           "@type": "xsd:string"
@@ -88,7 +91,8 @@
         },
         "credentials": {
           "@id": "dcp:credentials",
-          "@type": "@json"
+          "@type": "@json",
+          "@container": "@set"
         }
       }
     },

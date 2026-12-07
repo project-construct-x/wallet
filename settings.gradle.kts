@@ -2,12 +2,12 @@ rootProject.name = "identity-hub"
 
 pluginManagement {
     repositories {
-        mavenLocal()
         gradlePluginPortal()
         mavenCentral()
         maven {
             url = uri("https://central.sonatype.com/repository/maven-snapshots/")
         }
+        mavenLocal()
     }
 }
 
@@ -94,6 +94,7 @@ include(":extensions:api:identity-api:keypair-api")
 include(":extensions:api:identityhub-api-authentication")
 include(":extensions:api:identityhub-api-authorization")
 include(":extensions:api:lib:identityhub-api-authentication-lib")
+include(":extensions:api:lib:identityhub-api-authorization-lib")
 
 // Issuer Admin API
 include(":extensions:api:issuer-admin-api:issuer-admin-api-configuration")
@@ -144,7 +145,9 @@ include(":dist:bom:identityhub-base-bom")
 include(":dist:bom:identityhub-bom")
 include(":dist:bom:identityhub-oauth2-bom")
 include(":dist:bom:identityhub-feature-sql-bom")
+include(":dist:bom:identityhub-all-in-one")
 include(":dist:bom:issuerservice-base-bom")
 include(":dist:bom:issuerservice-bom")
 include(":dist:bom:issuerservice-oauth2-bom")
 include(":dist:bom:issuerservice-feature-sql-bom")
+include(":dist:bom:issuerservice-all-in-one")

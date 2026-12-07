@@ -23,18 +23,13 @@ dependencies {
     api(project(":spi:verifiable-credential-spi"))
     api(project(":protocols:dcp:dcp-spi"))
 
-    api(libs.edc.spi.jsonld)
-    api(libs.edc.spi.jwt)
     api(libs.edc.spi.core)
-    api(libs.edc.spi.identity.did)
 
+    implementation(project(":core:lib:common-lib"))
     implementation(project(":protocols:dcp:dcp-identityhub:credentials-api-configuration"))
     implementation(project(":protocols:dcp:dcp-transform-lib"))
-    implementation(libs.edc.spi.validator)
-    implementation(libs.edc.spi.web)
     implementation(libs.edc.spi.dcp)
-    implementation(libs.edc.lib.jerseyproviders)
-    implementation(libs.edc.lib.transform)
+    implementation(libs.edc.lib.core)
     implementation(libs.edc.dcp.transform)
     implementation(libs.jakarta.rsApi)
     testImplementation(libs.edc.junit)
@@ -47,6 +42,6 @@ dependencies {
 
 edcBuild {
     swagger {
-        apiGroup.set("credentials-api")
+        apiGroup("credentials-api")
     }
 }

@@ -18,6 +18,7 @@ import org.eclipse.edc.iam.decentralizedclaims.spi.model.PresentationQueryMessag
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialStatus;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialSubject;
+import org.eclipse.edc.iam.verifiablecredentials.spi.model.DataModelVersion;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.Issuer;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.RevocationServiceRegistry;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredential;
@@ -25,18 +26,26 @@ import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredentialC
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.presentationdefinition.PresentationDefinition;
 import org.eclipse.edc.identityhub.defaults.DiscriminatorMappingRegistryImpl;
 import org.eclipse.edc.identityhub.defaults.EdcScopeToCriterionTransformer;
+import org.eclipse.edc.identityhub.spi.transformation.ScopeToCriterionTransformer;
+import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VcStatus;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCredentialResource;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.resolution.QueryFailure;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
 import org.eclipse.edc.spi.monitor.Monitor;
+import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.result.Result;
 import org.eclipse.edc.spi.result.StoreResult;
 import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -47,13 +56,17 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCredentialResource.METADATA_SUPERSEDED_BY;
 import static org.eclipse.edc.junit.assertions.AbstractResultAssert.assertThat;
 import static org.eclipse.edc.spi.result.StoreResult.success;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class CredentialQueryResolverImplTest {
@@ -62,7 +75,7 @@ class CredentialQueryResolverImplTest {
     private final CredentialStore storeMock = mock();
     private final RevocationServiceRegistry revocationServiceRegistry = mock();
     private final Monitor monitor = mock();
-    private final CredentialQueryResolverImpl resolver = new CredentialQueryResolverImpl(storeMock, new EdcScopeToCriterionTransformer(new DiscriminatorMappingRegistryImpl()), revocationServiceRegistry, monitor);
+    private final CredentialQueryResolverImpl resolver = new CredentialQueryResolverImpl(storeMock, new EdcScopeToCriterionTransformer(new DiscriminatorMappingRegistryImpl()), revocationServiceRegistry, monitor, Clock.systemUTC());
 
     @BeforeEach
     void setUp() {
@@ -79,41 +92,74 @@ class CredentialQueryResolverImplTest {
     }
 
     @Test
+    void query_shouldQueryAllMatchingCredentials() {
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of()));
+
+        resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:read"));
+
+        // a presentation contains all matching credentials, not just the first page of the default size
+        verify(storeMock, atLeastOnce()).query(argThat(query -> query.getLimit() == Integer.MAX_VALUE));
+    }
+
+    @Test
+    void query_shouldExcludeCredentialsInErrorState() {
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of()));
+
+        resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:read"));
+
+        verify(storeMock, atLeastOnce()).query(argThat(query -> query.getFilterExpression().stream()
+                .anyMatch(c -> c.getOperandLeft().equals("state") && c.getOperator().equals("!=") && c.getOperandRight().equals(VcStatus.ERROR.code()))));
+    }
+
+    @Test
     void query_invalidAccessTokenScope_shouldReturnEmpty() {
         when(storeMock.query(any())).thenReturn(success(Collections.emptyList()));
-        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(), List.of("foobar"));
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of("foobar"));
         assertThat(res).isFailed();
         assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
         assertThat(res.getFailureDetail()).contains("Scope string cannot be converted: Scope string has invalid format.");
     }
 
     @Test
-    void query_noAccessTokenScope_noQueryScope_shouldReturnEmpty() {
-        when(storeMock.query(any())).thenReturn(success(Collections.emptyList()));
-        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(/*empty scopes*/), List.of());
-        assertThat(res).isSucceeded();
-        assertThat(res.getContent()).isEmpty();
+    void query_noQueryScope_shouldReturnFailure() {
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(/*empty scopes*/), List.of("org.eclipse.dspace.dcp.vc.type:AnotherCredential:read"));
+
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
+        assertThat(res.getFailureDetail()).contains("The query does not request any scopes.");
+        verifyNoInteractions(storeMock);
     }
 
     @Test
-    void query_noQueryScope_shouldAllPermitted() {
-        var credential = createCredentialResource("AnotherCredential");
-        when(storeMock.query(any())).thenReturn(success(List.of(credential)));
+    void query_noQueryScope_noAccessTokenScope_shouldReturnFailure() {
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(/*empty scopes*/), List.of());
 
-        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(/*empty scopes*/), List.of("org.eclipse.dspace.dcp.vc.type:AnotherCredential:read"));
-        assertThat(res).isSucceeded();
-        assertThat(res.getContent()).usingRecursiveFieldByFieldElementComparator().containsExactly(credential.getVerifiableCredential());
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
+        verifyNoInteractions(storeMock);
+    }
+
+    @Test
+    void query_noQueryScope_invalidAccessTokenScope_shouldReturnFailure() {
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(/*empty scopes*/), List.of("foobar"));
+
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
+        assertThat(res.getFailureDetail()).contains("The query does not request any scopes.");
+        verifyNoInteractions(storeMock);
     }
 
     @Test
     void query_noAccessTokenScope_withQueryScope_shouldReturnFailure() {
-        var credential = createCredentialResource("AnotherCredential");
-        when(storeMock.query(any()))
-                .thenReturn(success(List.of(credential)));
-
         var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery("org.eclipse.dspace.dcp.vc.type:AnotherCredential:read"), List.of());
-        assertThat(res).isSucceeded();
-        assertThat(res.getContent()).isEmpty();
+
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.UNAUTHORIZED_SCOPE);
+        assertThat(res.getFailureDetail()).contains("Permission was not granted on any credentials");
+        // the query is rejected without looking up any credentials
+        verifyNoInteractions(storeMock);
     }
 
     @Test
@@ -132,6 +178,75 @@ class CredentialQueryResolverImplTest {
         assertThat(res.failed()).isTrue();
         assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
         assertThat(res.getFailureDetail()).contains("Scope string cannot be converted: Scope string has invalid format.");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "org.eclipse.dspace.dcp.vc.type::read",
+            "org.eclipse.dspace.dcp.vc.type:#:read",
+            "org.eclipse.dspace.dcp.vc.type:https://www.w3.org/2018/credentials/v1#:read",
+    })
+    void query_requestedScopeWithoutType_shouldReturnFailure(String scope) {
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(scope), List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:read"));
+
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
+        assertThat(res.getFailureDetail()).contains("no credential type given");
+        verifyNoInteractions(storeMock);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "org.eclipse.dspace.dcp.vc.type::read",
+            "org.eclipse.dspace.dcp.vc.type:#:read",
+            "org.eclipse.dspace.dcp.vc.type:https://www.w3.org/2018/credentials/v1#:read",
+    })
+    void query_accessTokenScopeWithoutType_shouldReturnFailure(String scope) {
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of(scope));
+
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
+        assertThat(res.getFailureDetail()).contains("no credential type given");
+        verifyNoInteractions(storeMock);
+    }
+
+    @Test
+    void query_accessTokenScopeWithoutType_noQueryScope_shouldReturnFailure() {
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(/*empty scopes*/), List.of("org.eclipse.dspace.dcp.vc.type:#:read"));
+
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
+        verifyNoInteractions(storeMock);
+    }
+
+    // a custom transformer may return no criteria for a scope, which must not turn into a query for all credentials
+    @Test
+    void query_requestedScopeTransformedToNoCriteria_shouldReturnFailure() {
+        ScopeToCriterionTransformer transformer = mock();
+        when(transformer.transformScope(TEST_PARTICIPANT_CONTEXT_ID, "allowed")).thenReturn(Result.success(List.of(new Criterion("verifiableCredential.credential.type", "contains", "TestCredential"))));
+        when(transformer.transformScope(TEST_PARTICIPANT_CONTEXT_ID, "unrestricted")).thenReturn(Result.success(List.of()));
+        var resolver = new CredentialQueryResolverImpl(storeMock, transformer, revocationServiceRegistry, monitor, Clock.systemUTC());
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery("unrestricted"), List.of("allowed"));
+
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
+        assertThat(res.getFailureDetail()).contains("Scope 'unrestricted' does not restrict the credentials it selects.");
+        verifyNoInteractions(storeMock);
+    }
+
+    @Test
+    void query_accessTokenScopeTransformedToNoCriteria_shouldReturnFailure() {
+        ScopeToCriterionTransformer transformer = mock();
+        when(transformer.transformScope(TEST_PARTICIPANT_CONTEXT_ID, "unrestricted")).thenReturn(Result.success(List.of()));
+        var resolver = new CredentialQueryResolverImpl(storeMock, transformer, revocationServiceRegistry, monitor, Clock.systemUTC());
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery("unrestricted"), List.of("unrestricted"));
+
+        assertThat(res).isFailed();
+        assertThat(res.reason()).isEqualTo(QueryFailure.Reason.INVALID_SCOPE);
+        assertThat(res.getFailureDetail()).contains("Scope 'unrestricted' does not restrict the credentials it selects.");
+        verifyNoInteractions(storeMock);
     }
 
     @Test
@@ -166,7 +281,7 @@ class CredentialQueryResolverImplTest {
                 .thenReturn(success(List.of(credential2)));
 
         var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
-                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:read"));
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:all"));
 
         assertThat(res).isSucceeded();
         assertThat(res.getContent()).usingRecursiveFieldByFieldElementComparator().containsExactly(credential2.getVerifiableCredential());
@@ -320,6 +435,24 @@ class CredentialQueryResolverImplTest {
     }
 
     @Test
+    void query_whenExpiredAccordingToClock_doesNotInclude() {
+        var clock = Clock.fixed(Instant.now().plus(1, ChronoUnit.DAYS), ZoneOffset.UTC);
+        var resolverWithClock = new CredentialQueryResolverImpl(storeMock, new EdcScopeToCriterionTransformer(new DiscriminatorMappingRegistryImpl()), revocationServiceRegistry, monitor, clock);
+        var credential = createCredential("TestCredential")
+                .expirationDate(Instant.now().plus(1, ChronoUnit.HOURS))
+                .build();
+        var resource = createCredentialResource(credential).build();
+
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of(resource)));
+        var res = resolverWithClock.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).isEmpty();
+        verify(monitor).warning(eq("Credential '%s' is expired.".formatted(credential.getId())));
+    }
+
+    @Test
     void query_whenNotYetValidCredential_doesNotInclude() {
         var credential = createCredential("TestCredential")
                 .issuanceDate(Instant.now().plus(1, ChronoUnit.HOURS))
@@ -333,6 +466,22 @@ class CredentialQueryResolverImplTest {
         assertThat(res).isSucceeded();
         assertThat(res.getContent()).isEmpty();
         verify(monitor).warning(eq("Credential '%s' is not yet valid.".formatted(credential.getId())));
+    }
+
+    @Test
+    void query_whenCredentialHasNoIssuanceDate_includes() {
+        var credential = createCredential("TestCredential")
+                .dataModelVersion(DataModelVersion.V_2_0)
+                .issuanceDate(null)
+                .build();
+        var resource = createCredentialResource(credential).build();
+
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of(resource)));
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(resource.getVerifiableCredential());
     }
 
     @Test
@@ -354,8 +503,214 @@ class CredentialQueryResolverImplTest {
         verify(monitor).warning(eq("Credential '%s' not valid: revoked".formatted(credential.getId())));
     }
 
+    @Test
+    void query_whenSupersededCredential_doesNotInclude() {
+        var credential = createCredential("TestCredential").build();
+        var resource = createCredentialResource(credential)
+                .metadata(METADATA_SUPERSEDED_BY, "new-credential-id")
+                .build();
+
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of(resource)));
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"), List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).isEmpty();
+        verify(monitor).warning(eq("Credential '%s' was superseded by 'new-credential-id'.".formatted(resource.getId())));
+    }
+
+    // CS-PRES-12: a mixed set of one type - valid, expired and revoked - must present only the valid credential
+    @Test
+    @DisplayName("CS-PRES-12: only the valid credential of a valid/expired/revoked set is presented")
+    void query_mixedValidity_returnsOnlyValid() {
+        var valid = createCredential("TestCredential").expirationDate(Instant.now().plus(1, ChronoUnit.DAYS)).build();
+        var expired = createCredential("TestCredential").expirationDate(Instant.now().minus(1, ChronoUnit.DAYS)).build();
+        var revoked = createCredential("TestCredential")
+                .credentialStatus(new CredentialStatus("status-id", "StatusList2021Entry",
+                        Map.of("statusListCredential", "https://university.example/credentials/status/3",
+                                "statusPurpose", "revocation",
+                                "statusListIndex", 42)))
+                .build();
+        // only the revoked one carries a status list entry, so only it is checked against the registry
+        when(revocationServiceRegistry.checkValidity(revoked)).thenReturn(Result.failure("revoked"));
+        // built once: the resolver queries the store twice, and the two result sets are correlated by resource id
+        var resources = List.of(createCredentialResource(valid).build(),
+                createCredentialResource(expired).build(),
+                createCredentialResource(revoked).build());
+        when(storeMock.query(any())).thenAnswer(i -> success(resources));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:TestCredential:read"),
+                List.of("org.eclipse.dspace.dcp.vc.type:TestCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent().map(c -> c.credential().getId())).containsExactly(valid.getId());
+    }
+
+    // CS-PRES-11: a query for the vc.id alias returns exactly the credential with that id
+    @Test
+    @DisplayName("CS-PRES-11: a vc.id scope resolves to exactly that credential")
+    void query_byCredentialId() {
+        var credential = createCredential("TestCredential").build();
+        var resource = createCredentialResource(credential).build();
+        var idScope = "org.eclipse.dspace.dcp.vc.id:" + credential.getId();
+        when(storeMock.query(queryingFor(credential.getId()))).thenReturn(success(List.of(resource)));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(idScope), List.of(idScope));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(resource.getVerifiableCredential());
+        // the credential is selected by id, not by type
+        verify(storeMock, atLeastOnce()).query(argThat(q -> q.getFilterExpression().stream()
+                .anyMatch(c -> c.getOperandLeft().equals("verifiableCredential.credential.id") && c.getOperandRight().equals(credential.getId()))));
+    }
+
+    // negative variant: an id nobody holds yields an empty presentation rather than an error that leaks its absence
+    @Test
+    @DisplayName("CS-PRES-11: an unknown credential id yields an empty result, not an error")
+    void query_byCredentialId_whenUnknown_returnsEmpty() {
+        var idScope = "org.eclipse.dspace.dcp.vc.id:" + UUID.randomUUID();
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of()));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(idScope), List.of(idScope));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).isEmpty();
+    }
+
+    // scope escalation must be caught for the id alias too: an access token for one credential does not unlock another
+    @Test
+    @DisplayName("CS-PRES-11: a vc.id query for a credential the token does not authorize returns nothing")
+    void query_byCredentialId_whenNotAuthorized_returnsEmpty() {
+        var authorized = createCredential("TestCredential").build();
+        var other = createCredential("TestCredential").build();
+        when(storeMock.query(queryingFor(authorized.getId()))).thenReturn(success(List.of(createCredentialResource(authorized).build())));
+        when(storeMock.query(queryingFor(other.getId()))).thenReturn(success(List.of(createCredentialResource(other).build())));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.id:" + other.getId()),
+                List.of("org.eclipse.dspace.dcp.vc.id:" + authorized.getId()));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).isEmpty();
+    }
+
+    @Test
+    void query_credentialMatchedByTypeScopes_shouldBeReturnedOnce() {
+        var resource = createCredentialResource("VerifiableCredential", "MembershipCredential");
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of(resource)));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:VerifiableCredential:read", "org.eclipse.dspace.dcp.vc.type:MembershipCredential:read"),
+                List.of("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(resource.getVerifiableCredential());
+    }
+
+    @Test
+    void query_credentialMatchedByTypeAndIdScope_shouldBeReturnedOnce() {
+        var resource = createCredentialResource("MembershipCredential");
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of(resource)));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read",
+                        "org.eclipse.dspace.dcp.vc.id:" + resource.getVerifiableCredential().credential().getId()),
+                List.of("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(resource.getVerifiableCredential());
+    }
+
+    @Test
+    void query_sameScopeRequestedTwice_shouldReturnCredentialOnce() {
+        var resource = createCredentialResource("MembershipCredential");
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of(resource)));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read", "org.eclipse.dspace.dcp.vc.type:MembershipCredential:read"),
+                List.of("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(resource.getVerifiableCredential());
+    }
+
+    @Test
+    void query_repeatedScopeStrings_shouldQueryEachScopeOnce() {
+        var resource = createCredentialResource("MembershipCredential");
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of(resource)));
+        var scope = "org.eclipse.dspace.dcp.vc.type:MembershipCredential:read";
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(scope, scope, scope), List.of(scope, scope));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(resource.getVerifiableCredential());
+        verify(storeMock, times(1)).query(any());
+    }
+
+    @Test
+    void query_requestedScopesEqualAccessTokenScopes_shouldQueryEachScopeOnce() {
+        var membership = createCredentialResource("MembershipCredential");
+        var other = createCredentialResource("OtherCredential");
+        when(storeMock.query(queryingFor("MembershipCredential"))).thenReturn(success(List.of(membership)));
+        when(storeMock.query(queryingFor("OtherCredential"))).thenReturn(success(List.of(other)));
+        var scopes = List.of("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read", "org.eclipse.dspace.dcp.vc.type:OtherCredential:read");
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(scopes.toArray(String[]::new)), scopes);
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(membership.getVerifiableCredential(), other.getVerifiableCredential());
+        verify(storeMock, times(2)).query(any());
+    }
+
+    @Test
+    void query_requestedScopeNotAnAccessTokenScope_shouldQueryEachScopeOnce() {
+        var membership = createCredentialResource("VerifiableCredential", "MembershipCredential");
+        var other = createCredentialResource("VerifiableCredential", "OtherCredential");
+        var foreign = createCredentialResource("VerifiableCredential", "ForeignCredential");
+        when(storeMock.query(queryingFor("MembershipCredential"))).thenReturn(success(List.of(membership)));
+        when(storeMock.query(queryingFor("OtherCredential"))).thenReturn(success(List.of(other)));
+        when(storeMock.query(queryingFor("VerifiableCredential"))).thenReturn(success(List.of(membership, other, foreign)));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read", "org.eclipse.dspace.dcp.vc.type:VerifiableCredential:read"),
+                List.of("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read", "org.eclipse.dspace.dcp.vc.type:OtherCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(membership.getVerifiableCredential(), other.getVerifiableCredential());
+        verify(storeMock, times(3)).query(any());
+    }
+
+    @Test
+    void query_overlappingGrantedScopes_shouldReturnCredentialOnce() {
+        var resource = createCredentialResource("VerifiableCredential", "MembershipCredential");
+        when(storeMock.query(any())).thenAnswer(i -> success(List.of(resource)));
+        var scopes = List.of("org.eclipse.dspace.dcp.vc.type:VerifiableCredential:read", "org.eclipse.dspace.dcp.vc.type:MembershipCredential:read");
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID, createPresentationQuery(scopes.toArray(String[]::new)), scopes);
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(resource.getVerifiableCredential());
+    }
+
+    @Test
+    void query_overlappingScopes_shouldKeepDistinctCredentials() {
+        var membership = createCredentialResource("MembershipCredential");
+        var other = createCredentialResource("OtherCredential");
+        when(storeMock.query(queryingFor("MembershipCredential"))).thenReturn(success(List.of(membership)));
+        when(storeMock.query(queryingFor("VerifiableCredential"))).thenReturn(success(List.of(membership, other)));
+
+        var res = resolver.query(TEST_PARTICIPANT_CONTEXT_ID,
+                createPresentationQuery("org.eclipse.dspace.dcp.vc.type:MembershipCredential:read", "org.eclipse.dspace.dcp.vc.type:VerifiableCredential:read"),
+                List.of("org.eclipse.dspace.dcp.vc.type:VerifiableCredential:read"));
+
+        assertThat(res).isSucceeded();
+        assertThat(res.getContent()).containsExactly(membership.getVerifiableCredential(), other.getVerifiableCredential());
+    }
+
     private QuerySpec queryingFor(String slug) {
-        return argThat(q -> q.getFilterExpression().stream().anyMatch(c -> c.getOperandRight().toString().contains(slug)));
+        // null-safe: with more than one stubbed matcher, Mockito applies each to the placeholder argument of the others
+        return argThat(q -> q != null && q.getFilterExpression().stream().anyMatch(c -> c.getOperandRight().toString().contains(slug)));
     }
 
     private VerifiableCredentialResource.Builder createCredentialResource(VerifiableCredential cred) {

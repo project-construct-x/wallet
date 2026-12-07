@@ -28,15 +28,15 @@ import org.eclipse.edc.token.spi.TokenDecorator;
 import org.eclipse.edc.token.spi.TokenGenerationService;
 
 import java.time.Clock;
-import java.time.Instant;
+import java.time.Duration;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import static org.eclipse.edc.identityhub.core.services.verifiablepresentation.generators.PresentationGeneratorConstants.CONTROLLER_ADDITIONAL_DATA;
 import static org.eclipse.edc.identityhub.core.services.verifiablepresentation.generators.PresentationGeneratorConstants.VERIFIABLE_CREDENTIAL_PROPERTY;
 import static org.eclipse.edc.identityhub.core.services.verifiablepresentation.generators.PresentationGeneratorConstants.VP_TYPE_PROPERTY;
+import static org.eclipse.edc.identityhub.core.services.verifiablepresentation.generators.PresentationTokenClaims.presentationTokenClaims;
 
 /**
  * JwtPresentationCreator is an implementation of the PresentationCreator interface that generates Verifiable Presentations in JWT format.
@@ -44,19 +44,33 @@ import static org.eclipse.edc.identityhub.core.services.verifiablepresentation.g
  */
 public class JwtPresentationGenerator implements PresentationGenerator<String> {
     public static final String VERIFIABLE_PRESENTATION_CLAIM = "vp";
+    public static final Duration DEFAULT_VP_LIFETIME = Duration.ofSeconds(60);
     private final Clock clock;
+    private final Duration vpLifetime;
 
     private final TokenGenerationService tokenGenerationService;
+
+    /**
+     * Creates a JWT presentation based on a list of Verifiable Credential Containers. Presentations are valid for {@link #DEFAULT_VP_LIFETIME}.
+     *
+     * @param clock                  The clock used for generating timestamps.
+     * @param tokenGenerationService service to generate (JWT) tokens
+     */
+    public JwtPresentationGenerator(Clock clock, TokenGenerationService tokenGenerationService) {
+        this(clock, tokenGenerationService, DEFAULT_VP_LIFETIME);
+    }
 
     /**
      * Creates a JWT presentation based on a list of Verifiable Credential Containers.
      *
      * @param clock                  The clock used for generating timestamps.
      * @param tokenGenerationService service to generate (JWT) tokens
+     * @param vpLifetime             how long a presentation is valid after it was issued, i.e. the difference between its {@code exp} and {@code iat} claims
      */
-    public JwtPresentationGenerator(Clock clock, TokenGenerationService tokenGenerationService) {
+    public JwtPresentationGenerator(Clock clock, TokenGenerationService tokenGenerationService, Duration vpLifetime) {
         this.clock = clock;
         this.tokenGenerationService = tokenGenerationService;
+        this.vpLifetime = vpLifetime;
     }
 
     /**
@@ -95,11 +109,6 @@ public class JwtPresentationGenerator implements PresentationGenerator<String> {
             throw new IllegalArgumentException("Must provide additional data: '%s'".formatted(CONTROLLER_ADDITIONAL_DATA));
         }
 
-        var controller = additionalData.get(CONTROLLER_ADDITIONAL_DATA).toString();
-        var composedKeyId = publicKeyId;
-        if (!publicKeyId.startsWith(controller)) {
-            composedKeyId = controller + "#" + publicKeyId;
-        }
 
         var rawVcs = credentials.stream()
                 .map(VerifiableCredentialContainer::rawVc)
@@ -107,19 +116,17 @@ public class JwtPresentationGenerator implements PresentationGenerator<String> {
         var tokenResult = tokenGenerationService.generate(participantContextId, privateKeyAlias, vpDecorator(rawVcs, issuerId), tp -> {
             additionalData.forEach(tp::claims);
             return tp;
-        }, new KeyIdDecorator(composedKeyId));
+        }, new KeyIdDecorator(publicKeyId));
 
         return tokenResult.map(TokenRepresentation::getToken).orElseThrow(f -> new EdcException(f.getFailureDetail()));
     }
 
     private TokenDecorator vpDecorator(List<String> rawVcs, String issuerId) {
-        var now = Date.from(clock.instant());
-        return tp -> tp.claims(JwtRegisteredClaimNames.ISSUER, issuerId)
-                .claims(JwtRegisteredClaimNames.ISSUED_AT, now)
-                .claims(JwtRegisteredClaimNames.NOT_BEFORE, now)
-                .claims(JwtRegisteredClaimNames.JWT_ID, UUID.randomUUID().toString())
-                .claims(VERIFIABLE_PRESENTATION_CLAIM, createVpClaim(rawVcs))
-                .claims(JwtRegisteredClaimNames.EXPIRATION_TIME, Date.from(Instant.now().plusSeconds(60)));
+        var now = clock.instant();
+        var registeredClaims = presentationTokenClaims(now, vpLifetime, issuerId, null);
+        return tp -> registeredClaims.decorate(tp)
+                .claims(JwtRegisteredClaimNames.NOT_BEFORE, Date.from(now))
+                .claims(VERIFIABLE_PRESENTATION_CLAIM, createVpClaim(rawVcs));
     }
 
     private Map<String, Object> createVpClaim(List<String> rawVcs) {

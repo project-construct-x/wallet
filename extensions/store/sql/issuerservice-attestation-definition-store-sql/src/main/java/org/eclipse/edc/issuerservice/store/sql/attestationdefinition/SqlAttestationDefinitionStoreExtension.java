@@ -29,8 +29,15 @@ import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import static org.eclipse.edc.issuerservice.store.sql.attestationdefinition.SqlAttestationDefinitionStoreExtension.NAME;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.FEATURE_KEY;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.POSTGRES;
 
-@Extension(value = NAME)
+/**
+ * Provides the SQL-backed {@link AttestationDefinitionStore} and registers its schema with the
+ * {@link SqlSchemaBootstrapper}. Falls back to the {@link PostgresDialectStatements} if no
+ * {@link AttestationDefinitionStoreStatements} are provided. Bound to {@code edc.feature.persistence=postgres}.
+ */
+@Extension(value = NAME, featureKey = FEATURE_KEY, featureValue = POSTGRES)
 public class SqlAttestationDefinitionStoreExtension implements ServiceExtension {
     public static final String NAME = "IssuerService Attestation Definition SQL Store Extension";
 
@@ -57,7 +64,7 @@ public class SqlAttestationDefinitionStoreExtension implements ServiceExtension 
 
     @Provider
     public AttestationDefinitionStore createSqlStore() {
-        return new SqlAttestationDefinitionStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager.getMapper(),
+        return new SqlAttestationDefinitionStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager::getMapper,
                 queryExecutor, getStatementImpl());
     }
 

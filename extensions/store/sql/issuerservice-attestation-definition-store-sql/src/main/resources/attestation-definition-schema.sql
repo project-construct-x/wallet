@@ -19,12 +19,10 @@ CREATE TABLE IF NOT EXISTS attestation_definitions
     participant_context_id       VARCHAR    NOT NULL        ,
     attestation_type             VARCHAR    NOT NULL        ,
     configuration                JSON       DEFAULT '{}'    ,
+    private_properties           JSON       DEFAULT '{}'    ,
     created_date                 BIGINT     NOT NULL        ,
     last_modified_date           BIGINT     NOT NULL        ,
-    PRIMARY KEY (id)
+    CONSTRAINT attestation_definitions_participant_id_pk PRIMARY KEY (participant_context_id, id)
 );
-
-CREATE UNIQUE INDEX IF NOT EXISTS attestation_definition_ix
-    ON attestation_definitions (id);
 
 

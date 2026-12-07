@@ -16,7 +16,7 @@ package org.eclipse.edc.issuerservice.api.admin.holder;
 
 import org.eclipse.edc.api.auth.spi.AuthorizationService;
 import org.eclipse.edc.identityhub.spi.webcontext.IdentityHubApiContext;
-import org.eclipse.edc.issuerservice.api.admin.holder.v1.unstable.IssuerHolderAdminApiController;
+import org.eclipse.edc.issuerservice.api.admin.holder.v1.IssuerHolderAdminApiController;
 import org.eclipse.edc.issuerservice.spi.holder.HolderService;
 import org.eclipse.edc.issuerservice.spi.holder.model.Holder;
 import org.eclipse.edc.participantcontext.spi.types.ParticipantResource;
@@ -30,6 +30,10 @@ import org.eclipse.edc.web.spi.WebService;
 
 import static org.eclipse.edc.issuerservice.api.admin.holder.IssuerHolderAdminApiExtension.NAME;
 
+/**
+ * Registers the {@link IssuerHolderAdminApiController} on the Issuer Admin API and the {@link Holder} lookup function
+ * on the {@link AuthorizationService}.
+ */
 @Extension(value = NAME)
 public class IssuerHolderAdminApiExtension implements ServiceExtension {
 
@@ -51,10 +55,6 @@ public class IssuerHolderAdminApiExtension implements ServiceExtension {
         authorizationService.addLookupFunction(Holder.class, this::findById);
         var controller = new IssuerHolderAdminApiController(authorizationService, holderService);
         webService.registerResource(IdentityHubApiContext.ISSUERADMIN, controller);
-    }
-
-    public Holder findById(String holderId) {
-        return holderService.findById(holderId).getContent();
     }
 
     private ParticipantResource findById(String owner, String id) {

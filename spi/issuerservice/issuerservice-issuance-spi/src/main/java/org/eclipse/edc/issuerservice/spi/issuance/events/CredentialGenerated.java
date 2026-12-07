@@ -15,12 +15,15 @@
 package org.eclipse.edc.issuerservice.spi.issuance.events;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredential;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 
 import java.util.Collection;
 import java.util.List;
 
+/**
+ * Published when the credentials of an issuance process were generated, before they are delivered to the holder.
+ */
 public class CredentialGenerated extends IssuanceEvent {
     private Collection<VerifiableCredential> credentials;
 

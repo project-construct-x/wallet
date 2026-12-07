@@ -17,11 +17,8 @@ plugins {
     `maven-publish`
 }
 
-val swagger: String by project
-
 dependencies {
-    api(libs.edc.spi.participantcontext)
-    implementation(libs.edc.spi.identity.did) // ParticipantManifest#serviceEndpoint
+    api(libs.edc.spi.core)
     implementation(libs.opentelemetry.api)
-    testImplementation(libs.edc.lib.json)
+    testImplementation(libs.edc.lib.core)
 }

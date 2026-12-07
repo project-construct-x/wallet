@@ -52,9 +52,9 @@ public class IdentityHub extends AbstractIdentityHub {
                 .build();
     }
 
-    public Service createServiceEndpoint(String participantContextId) {
+    public Service createServiceEndpoint(String participantContextId, String did) {
         var credentialServiceEndpoint = format("%s/%s", credentialsEndpoint.get().getUrl(), storageApiBasePath(participantContextId));
-        return new Service("credential-service-id", "CredentialService", credentialServiceEndpoint);
+        return new Service(did + "#credential-service", "CredentialService", credentialServiceEndpoint);
     }
 
     private @NotNull String storageApiBasePath(String participantContextId) {
@@ -93,9 +93,20 @@ public class IdentityHub extends AbstractIdentityHub {
         return getCredentialRequestForParticipant(participantContextId, null);
     }
 
+    /**
+     * Stores the request, replacing a stored one with the same ID: the request takes over the version of the stored one, so
+     * that saving it is not rejected as a conflict.
+     */
     public void storeHolderRequest(HolderCredentialRequest request) {
         transactionContext.execute(() -> {
-            credentialRequestStore.save(request);
+            var existing = credentialRequestStore.findById(request.getId());
+            if (existing != null) {
+                request.setVersion(existing.getVersion());
+            }
+            var result = credentialRequestStore.save(request);
+            if (result.failed()) {
+                throw new IllegalStateException("Cannot store holder request %s: %s".formatted(request.getId(), result.getFailureDetail()));
+            }
         });
     }
 

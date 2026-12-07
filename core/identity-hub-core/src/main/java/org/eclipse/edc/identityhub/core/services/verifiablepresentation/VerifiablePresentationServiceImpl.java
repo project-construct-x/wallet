@@ -30,7 +30,6 @@ import org.jetbrains.annotations.Nullable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.stream.Collectors;
 
 import static com.nimbusds.jwt.JWTClaimNames.AUDIENCE;
@@ -41,7 +40,14 @@ import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialForm
 import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC2_0_JOSE;
 import static org.eclipse.edc.identityhub.core.services.verifiablepresentation.generators.LdpPresentationGenerator.TYPE_ADDITIONAL_DATA;
 
+/**
+ * {@link VerifiablePresentationService} that groups the credentials by format and creates one presentation per format
+ * with the {@link PresentationCreatorRegistry}, for {@link CredentialFormat#VC1_0_JWT},
+ * {@link CredentialFormat#VC1_0_LD} and {@link CredentialFormat#VC2_0_JOSE}. Credentials in other formats are left out
+ * with a warning.
+ */
 public class VerifiablePresentationServiceImpl implements VerifiablePresentationService {
+    private static final List<CredentialFormat> PRESENTED_FORMATS = List.of(VC1_0_JWT, VC1_0_LD, VC2_0_JOSE);
     private final PresentationCreatorRegistry registry;
     private final Monitor monitor;
 
@@ -75,6 +81,13 @@ public class VerifiablePresentationServiceImpl implements VerifiablePresentation
         var ldp11Vcs = ofNullable(groups.get(VC1_0_LD)).orElseGet(List::of);
         var jwt20Vcs = ofNullable(groups.get(VC2_0_JOSE)).orElseGet(List::of);
 
+        var omittedVcs = credentials.stream()
+                .filter(vc -> !PRESENTED_FORMATS.contains(vc.format()))
+                .map(vc -> "%s -> %s".formatted(vc.credential().getId(), vc.format()))
+                .toList();
+        if (!omittedVcs.isEmpty()) {
+            monitor.warning("The following credentials are left out of the presentation, because only credentials in formats %s can be presented: %s".formatted(PRESENTED_FORMATS, omittedVcs));
+        }
 
         var vpToken = new ArrayList<>();
         var additionalDataJwt = new HashMap<String, Object>();
@@ -86,7 +99,9 @@ public class VerifiablePresentationServiceImpl implements VerifiablePresentation
         }
 
         if (!ldp11Vcs.isEmpty()) {
-            JsonObject ld11Vp = registry.createPresentation(participantContextId, ldp11Vcs, VC1_0_LD, Map.of(TYPE_ADDITIONAL_DATA, List.of(VERIFIABLE_PRESENTATION_TYPE)));
+            var additionalDataLdp = new HashMap<String, Object>(additionalDataJwt);
+            additionalDataLdp.put(TYPE_ADDITIONAL_DATA, List.of(VERIFIABLE_PRESENTATION_TYPE));
+            JsonObject ld11Vp = registry.createPresentation(participantContextId, ldp11Vcs, VC1_0_LD, additionalDataLdp);
             vpToken.add(ld11Vp);
         }
 

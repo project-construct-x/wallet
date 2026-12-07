@@ -34,6 +34,7 @@ import org.eclipse.edc.validator.spi.ValidationResult;
 import org.eclipse.edc.validator.spi.Violation;
 import org.eclipse.edc.web.jersey.testfixtures.RestControllerTestBase;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -46,11 +47,14 @@ import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObje
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_PROFILE_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialOfferMessage.CREDENTIALS_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialOfferMessage.CREDENTIAL_ISSUER_TERM;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ApiTest
@@ -62,15 +66,20 @@ class CredentialOfferApiControllerTest extends RestControllerTestBase {
     private final DcpIssuerTokenVerifier tokenVerifier = mock();
     private final IdentityHubParticipantContextService participantContextService = mock();
     private final CredentialOfferService offerService = mock();
-    private final CredentialOfferApiController controller = new CredentialOfferApiController(validatorRegistry, typeTransformerRegistry, tokenVerifier, participantContextService, offerService, new TitaniumJsonLd(mock()));
+    private final CredentialObjectResolver credentialObjectResolver = mock();
+    private final CredentialOfferApiController controller = new CredentialOfferApiController(validatorRegistry, typeTransformerRegistry, tokenVerifier, participantContextService, offerService, new TitaniumJsonLd(mock()), credentialObjectResolver,
+            mock());
 
     @BeforeEach
     void setUp() {
+        when(participantContextService.rejectIfDeactivated(any())).thenCallRealMethod();
         when(validatorRegistry.validate(anyString(), any())).thenReturn(ValidationResult.success());
+
+        when(credentialObjectResolver.resolve(any(), any())).thenAnswer(i -> Result.success(i.getArgument(1)));
 
         when(tokenVerifier.verify(any(), anyString())).thenReturn(Result.success(
                 ClaimToken.Builder.newInstance()
-                        .claim("foo", "bar")
+                        .claim("iss", "test-issuer")
                         .build()
         ));
 
@@ -92,13 +101,14 @@ class CredentialOfferApiControllerTest extends RestControllerTestBase {
     }
 
     @Test
+    @DisplayName("CS-OFF-01: a valid CredentialOfferMessage is accepted")
     void offerCredential_success() {
         baseRequest()
                 .body(createRequestBody())
                 .post()
                 .then()
                 .log().ifValidationFails()
-                .statusCode(204);
+                .statusCode(200);
     }
 
     @Test
@@ -122,17 +132,7 @@ class CredentialOfferApiControllerTest extends RestControllerTestBase {
     }
 
     @Test
-    void offerCredential_invalidAuthToken_expect403() {
-        when(tokenVerifier.verify(any(), anyString())).thenReturn(Result.failure("foobar"));
-        baseRequest()
-                .body(createRequestBody())
-                .post()
-                .then()
-                .log().ifValidationFails()
-                .statusCode(403);
-    }
-
-    @Test
+    @DisplayName("TOK-02: an offer without an Authorization header is rejected with 401")
     void offerCredential_missingAuthHeader_expect401() {
         given()
                 .contentType("application/json")
@@ -153,7 +153,30 @@ class CredentialOfferApiControllerTest extends RestControllerTestBase {
                 .post()
                 .then()
                 .log().ifValidationFails()
-                .statusCode(401);
+                .statusCode(401)
+                // answered like a failed token verification, so the participant's existence cannot be told
+                .body(containsString("ID token verification failed"))
+                .body(not(containsString("foobar")));
+    }
+
+    @Test
+    void offerCredential_participantDeactivated_expect401() {
+        when(participantContextService.getParticipantContext(anyString())).thenReturn(ServiceResult.success(
+                IdentityHubParticipantContext.Builder.newInstance()
+                        .participantContextId("test-id")
+                        .did("did:web:test-id")
+                        .state(ParticipantContextState.DEACTIVATED)
+                        .apiTokenAlias("test-alias")
+                        .build()
+        ));
+        baseRequest()
+                .body(createRequestBody())
+                .post()
+                .then()
+                .log().ifValidationFails()
+                .statusCode(401)
+                .body(containsString("ID token verification failed"));
+        verifyNoInteractions(offerService);
     }
 
     @Test
@@ -177,6 +200,59 @@ class CredentialOfferApiControllerTest extends RestControllerTestBase {
                 .then()
                 .log().ifValidationFails()
                 .statusCode(409);
+    }
+
+    // CS-OFF-07 / CS-STOR-15: token-verification failure must return the same status code on both DCP endpoints — aligned on 401 (the Storage API already returns 401; this endpoint currently returns 403)
+    @Test
+    @DisplayName("CS-OFF-07 / CS-STOR-15: token verification failure returns 401, consistently on the Offer and Storage APIs")
+    void offerCredential_invalidAuthToken_statusCode401() {
+        when(tokenVerifier.verify(any(), anyString())).thenReturn(Result.failure("DID resolution failed with HTTP 500"));
+
+        // 401 is the agreed code for token-verification failures on both DCP endpoints
+        baseRequest()
+                .body(createRequestBody())
+                .post()
+                .then()
+                .log().ifValidationFails()
+                .statusCode(401)
+                .body(not(containsString("HTTP 500")));
+        // the offer is only processed once the sender is authenticated
+        verifyNoInteractions(validatorRegistry, typeTransformerRegistry);
+    }
+
+    @Test
+    void offerCredential_unsupportedContext_expect400() {
+        var body = Json.createObjectBuilder(createRequestBody())
+                .add("@context", "https://example.com/unknown-context.jsonld")
+                .build();
+
+        baseRequest()
+                .body(body)
+                .post()
+                .then()
+                .log().ifValidationFails()
+                .statusCode(400)
+                .body(containsString("Invalid JSON-LD"))
+                .body(not(containsString("unknown-context")));
+        verifyNoInteractions(validatorRegistry, offerService);
+    }
+
+    @Test
+    void offerCredential_issuerDiffersFromTokenIssuer_expect403() {
+        when(tokenVerifier.verify(any(), anyString())).thenReturn(Result.success(
+                ClaimToken.Builder.newInstance()
+                        .claim("iss", "another-issuer")
+                        .build()
+        ));
+
+        baseRequest()
+                .body(createRequestBody())
+                .post()
+                .then()
+                .log().ifValidationFails()
+                .statusCode(403);
+
+        verifyNoInteractions(credentialObjectResolver, offerService);
     }
 
     @Override

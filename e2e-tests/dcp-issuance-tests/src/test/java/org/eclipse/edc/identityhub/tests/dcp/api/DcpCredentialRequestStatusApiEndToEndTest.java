@@ -20,6 +20,7 @@ import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import org.eclipse.edc.iam.did.spi.resolution.DidPublicKeyResolver;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.issuerservice.IssuerService;
 import org.eclipse.edc.issuerservice.spi.holder.HolderService;
 import org.eclipse.edc.issuerservice.spi.holder.model.Holder;
@@ -41,6 +42,7 @@ import org.eclipse.edc.validator.spi.ValidationResult;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
@@ -53,6 +55,7 @@ import java.util.UUID;
 import static io.restassured.http.ContentType.JSON;
 import static jakarta.ws.rs.core.HttpHeaders.AUTHORIZATION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.eclipse.edc.iam.did.spi.document.VerificationRelationship.CAPABILITY_INVOCATION;
 import static org.eclipse.edc.identityhub.tests.dcp.TestData.ISSUER_RUNTIME_NAME;
 import static org.eclipse.edc.identityhub.verifiablecredentials.testfixtures.JwtCreationUtil.generateJwt;
 import static org.eclipse.edc.identityhub.verifiablecredentials.testfixtures.VerifiableCredentialTestUtil.generateEcKey;
@@ -85,20 +88,21 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
         }
 
         private static @NotNull String issuanceStatusUrl(String id) {
-            return "/v1beta/participants/%s/requests/%s".formatted(ISSUER_ID, id);
+            return "/v1/participants/%s/requests/%s".formatted(ISSUER_ID, id);
         }
 
 
         @AfterEach
         void teardown(HolderService holderService, CredentialDefinitionService credentialDefinitionService) {
-            holderService.queryHolders(QuerySpec.max()).getContent()
-                    .forEach(p -> holderService.deleteHolder(p.getHolderId()).getContent());
+            holderService.queryHolders(QuerySpec.none()).getContent()
+                    .forEach(p -> holderService.deleteHolder(p.getParticipantContextId(), p.getHolderId()).getContent());
 
-            credentialDefinitionService.queryCredentialDefinitions(QuerySpec.max()).getContent()
-                    .forEach(c -> credentialDefinitionService.deleteCredentialDefinition(c.getId()).getContent());
+            credentialDefinitionService.queryCredentialDefinitions(QuerySpec.none()).getContent()
+                    .forEach(c -> credentialDefinitionService.deleteCredentialDefinition(c.getParticipantContextId(), c.getId()).getContent());
         }
 
         @Test
+        @DisplayName("IS-STAT-01: the requesting holder reads the status of its own request")
         void credentialStatus(IssuerService issuer, HolderService holderService,
                               IssuanceProcessStore issuanceProcessStore) throws JOSEException {
 
@@ -110,7 +114,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
             var token = generateSiToken();
 
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
 
             var response = issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -130,6 +134,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("IS-STAT-03: a different holder with a valid token cannot read another holder's request")
         void credentialStatus_wrongParticipant_shouldReturn401(IssuerService issuer, HolderService holderService,
                                                                IssuanceProcessStore issuanceProcessStore) throws JOSEException {
 
@@ -146,7 +151,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
 
             var token = generateSiToken(ISSUER_DID, wrongParticipantDid, wrongParticipantKey);
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(wrongParticipantKeyId))).thenReturn(Result.success(wrongParticipantKey.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(wrongParticipantKeyId), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(wrongParticipantKey.toPublicKey()));
 
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -159,6 +164,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("TOK-02: a status query without an Authorization header is rejected with 401")
         void credentialStatus_tokenNotPresent_shouldReturn401(IssuerService issuer) {
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -197,7 +203,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
 
             var token = generateSiToken();
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1))).thenReturn(Result.success(spoofedKey.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(spoofedKey.toPublicKey()));
 
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -210,6 +216,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("TOK-09: a 'kid' naming a verification method outside the sender's DID document is rejected with 401")
         void credentialStatus_spoofedKeyId_shouldReturn401(IssuerService issuer, HolderService holderService, IssuanceProcessStore issuanceProcessStore) throws JOSEException {
             var process = createIssuanceProcess();
             holderService.createHolder(createHolder(PARTICIPANT_DID, PARTICIPANT_DID, "Participant"));
@@ -219,7 +226,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
 
             var token = generateSiToken(spoofedKey);
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(spoofedKeyId))).thenReturn(Result.success(spoofedKey.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(spoofedKeyId), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(spoofedKey.toPublicKey()));
 
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -233,6 +240,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("TOK-05: an 'aud' that is not the receiver's DID is rejected with 401")
         void credentialStatus_wrongTokenAudience_shouldReturn401(IssuerService issuer, HolderService holderService, IssuanceProcessStore issuanceProcessStore) throws JOSEException {
 
             var process = createIssuanceProcess();
@@ -245,7 +253,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
 
             var token = generateSiToken("wrong-audience");
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
 
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -290,7 +298,7 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
 
         private Holder createHolder(String id, String did, String name) {
             return Holder.Builder.newInstance()
-                    .participantContextId(UUID.randomUUID().toString())
+                    .participantContextId(ISSUER_ID)
                     .holderId(id)
                     .did(did)
                     .holderName(name)
@@ -318,19 +326,16 @@ public class DcpCredentialRequestStatusApiEndToEndTest {
     @Nested
     @PostgresqlIntegrationTest
     class Postgres extends Tests {
+        static final String ISSUER = "issuer";
 
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-
-        private static final String ISSUER = "issuer";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(ISSUER);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension ISSUER_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()

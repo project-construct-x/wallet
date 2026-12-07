@@ -40,6 +40,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC1_0_JWT;
+import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC2_0_JOSE;
 import static org.eclipse.edc.identityhub.spi.participantcontext.model.KeyPairUsage.CREDENTIAL_SIGNING;
 import static org.eclipse.edc.junit.assertions.AbstractResultAssert.assertThat;
 import static org.eclipse.edc.spi.result.ServiceResult.success;
@@ -78,13 +79,21 @@ public class CredentialGeneratorRegistryImplTest {
 
         when(claimsMapper.apply(anyList(), any())).thenReturn(Result.success(Map.of()));
         when(participantContextService.getParticipantContext("participantContextId")).thenReturn(success(participantContext));
-        when(holderService.findById("holderId")).thenReturn(success(participant));
+        when(holderService.findById("participantContextId", "holderId")).thenReturn(success(participant));
         when(keyPairService.getActiveKeyPairForUsage(anyString(), eq(CREDENTIAL_SIGNING))).thenReturn(success(key));
         when(generator.generateCredential(anyString(), eq(definition), eq(key.getPrivateKeyAlias()), eq(key.getKeyId()), eq("issuerDid"), eq("participantDid"), any())).thenReturn(Result.success(mock()));
         var request = new CredentialGenerationRequest(definition, VC1_0_JWT);
         var result = credentialGeneratorRegistry.generateCredential("participantContextId", "holderId", request, Map.of());
 
         assertThat(result).isSucceeded();
+    }
+
+    @Test
+    void supports_shouldTellWhetherGeneratorWasAdded() {
+        credentialGeneratorRegistry.addGenerator(VC1_0_JWT, mock(CredentialGenerator.class));
+
+        assertThat(credentialGeneratorRegistry.supports(VC1_0_JWT)).isTrue();
+        assertThat(credentialGeneratorRegistry.supports(VC2_0_JOSE)).isFalse();
     }
 
     @Test
@@ -132,7 +141,7 @@ public class CredentialGeneratorRegistryImplTest {
 
         when(claimsMapper.apply(anyList(), any())).thenReturn(Result.success(Map.of()));
         when(participantContextService.getParticipantContext("participantContextId")).thenReturn(success(participantContext));
-        when(holderService.findById("holderId")).thenReturn(ServiceResult.notFound("not found"));
+        when(holderService.findById("participantContextId", "holderId")).thenReturn(ServiceResult.notFound("not found"));
 
         var request = new CredentialGenerationRequest(definition, VC1_0_JWT);
         var result = credentialGeneratorRegistry.generateCredential("participantContextId", "holderId", request, Map.of());
@@ -157,7 +166,7 @@ public class CredentialGeneratorRegistryImplTest {
 
         when(claimsMapper.apply(anyList(), any())).thenReturn(Result.success(Map.of()));
         when(participantContextService.getParticipantContext("participantContextId")).thenReturn(success(participantContext));
-        when(holderService.findById("holderId")).thenReturn(success(participant));
+        when(holderService.findById("participantContextId", "holderId")).thenReturn(success(participant));
         when(keyPairService.getActiveKeyPairForUsage(anyString(), eq(CREDENTIAL_SIGNING))).thenReturn(ServiceResult.notFound("foobar"));
 
         var request = new CredentialGenerationRequest(definition, VC1_0_JWT);
@@ -238,7 +247,6 @@ public class CredentialGeneratorRegistryImplTest {
                 .mapping(new MappingDefinition("input", "outut", true))
                 .participantContextId("participantContextId")
                 .jsonSchema("{}")
-                .formatFrom(VC1_0_JWT)
                 .build();
     }
 }

@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
@@ -31,13 +32,14 @@ import java.util.Set;
 
 import static io.restassured.RestAssured.given;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC1_0_JWT;
 import static org.hamcrest.Matchers.emptyString;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ComponentTest
@@ -66,6 +68,9 @@ class IssuerCredentialDefinitionAdminApiControllerTest extends RestControllerTes
                 .statusCode(201)
                 .header("Location", endsWith("/credentialdefinitions/test-id"))
                 .body(emptyString());
+
+        // the profile is passed on, the format of the request is not: the definition gets that of its profile
+        verify(credentialDefinitionService).createCredentialDefinition(argThat(definition -> "vc20-bssl/jwt".equals(definition.getProfile())));
     }
 
     @Test
@@ -92,6 +97,8 @@ class IssuerCredentialDefinitionAdminApiControllerTest extends RestControllerTes
                 .log().ifValidationFails()
                 .statusCode(200)
                 .body(emptyString());
+
+        verify(credentialDefinitionService).updateCredentialDefinition(argThat(definition -> "vc20-bssl/jwt".equals(definition.getProfile())));
     }
 
     @Test
@@ -110,7 +117,7 @@ class IssuerCredentialDefinitionAdminApiControllerTest extends RestControllerTes
     @Test
     void getCredentialDefinitionById() {
         var test = credentialDefinition();
-        when(credentialDefinitionService.findCredentialDefinitionById(any())).thenReturn(ServiceResult.success(test));
+        when(credentialDefinitionService.findCredentialDefinitionById(any(), any())).thenReturn(ServiceResult.success(test));
 
         var response = baseRequest()
                 .get("/test-id")
@@ -124,7 +131,7 @@ class IssuerCredentialDefinitionAdminApiControllerTest extends RestControllerTes
 
     @Test
     void getCredentialDefinitionById_notFound() {
-        when(credentialDefinitionService.findCredentialDefinitionById(any())).thenReturn(ServiceResult.notFound("not found"));
+        when(credentialDefinitionService.findCredentialDefinitionById(any(), any())).thenReturn(ServiceResult.notFound("not found"));
 
         baseRequest()
                 .get("/test-id")
@@ -174,7 +181,7 @@ class IssuerCredentialDefinitionAdminApiControllerTest extends RestControllerTes
     private RequestSpecification baseRequest() {
         return given()
                 .contentType("application/json")
-                .baseUri("http://localhost:" + port + Versions.UNSTABLE + "/participants/%s/credentialdefinitions".formatted(PARTICIPANT_ID_ENCODED))
+                .baseUri("http://localhost:" + port + Versions.STABLE + "/participants/%s/credentialdefinitions".formatted(PARTICIPANT_ID_ENCODED))
                 .when();
     }
 
@@ -186,7 +193,7 @@ class IssuerCredentialDefinitionAdminApiControllerTest extends RestControllerTes
                 .jsonSchema("json-schema")
                 .jsonSchemaUrl("json-schema-url")
                 .participantContextId(PARTICIPANT_ID)
-                .formatFrom(VC1_0_JWT)
+                .profile("vc20-bssl/jwt")
                 .build();
     }
 }

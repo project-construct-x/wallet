@@ -14,9 +14,11 @@
 
 package org.eclipse.edc.identityhub.keypairs;
 
+import com.nimbusds.jose.jwk.JWK;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.instrumentation.annotations.WithSpan;
 import org.eclipse.edc.identityhub.spi.keypair.KeyPairService;
+import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairEventListener;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairObservable;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairResource;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairState;
@@ -28,6 +30,7 @@ import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyPairUsage;
 import org.eclipse.edc.participantcontext.spi.store.ParticipantContextStore;
 import org.eclipse.edc.participantcontext.spi.types.ParticipantContextState;
 import org.eclipse.edc.security.token.jwt.CryptoConverter;
+import org.eclipse.edc.spi.EdcException;
 import org.eclipse.edc.spi.event.Event;
 import org.eclipse.edc.spi.event.EventEnvelope;
 import org.eclipse.edc.spi.event.EventSubscriber;
@@ -35,7 +38,6 @@ import org.eclipse.edc.spi.monitor.Monitor;
 import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.result.AbstractResult;
-import org.eclipse.edc.spi.result.Result;
 import org.eclipse.edc.spi.result.ServiceResult;
 import org.eclipse.edc.spi.result.StoreResult;
 import org.eclipse.edc.spi.security.Vault;
@@ -43,12 +45,13 @@ import org.eclipse.edc.transaction.spi.TransactionContext;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.time.Instant;
+import java.time.Clock;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
-import java.util.Optional;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantContextState.ACTIVATED;
@@ -56,6 +59,10 @@ import static org.eclipse.edc.participantcontext.spi.types.ParticipantContextSta
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantResource.queryByParticipantContextId;
 import static org.eclipse.edc.spi.result.ServiceResult.success;
 
+/**
+ * {@link KeyPairService} that keeps key pairs in the {@link KeyPairResourceStore} and the private keys it generates in
+ * the {@link Vault}. Deletes the key pairs of a participant context on {@link ParticipantContextDeleted}.
+ */
 public class KeyPairServiceImpl implements KeyPairService, EventSubscriber {
     private final KeyPairResourceStore keyPairResourceStore;
     private final Vault vault;
@@ -63,121 +70,72 @@ public class KeyPairServiceImpl implements KeyPairService, EventSubscriber {
     private final KeyPairObservable observable;
     private final TransactionContext transactionContext;
     private final ParticipantContextStore participantContextService;
+    private final Clock clock;
 
-    public KeyPairServiceImpl(KeyPairResourceStore keyPairResourceStore, Vault vault, Monitor monitor, KeyPairObservable observable, TransactionContext transactionContext, ParticipantContextStore participantContextService) {
+    public KeyPairServiceImpl(KeyPairResourceStore keyPairResourceStore, Vault vault, Monitor monitor, KeyPairObservable observable, TransactionContext transactionContext,
+                              ParticipantContextStore participantContextService, Clock clock) {
         this.keyPairResourceStore = keyPairResourceStore;
         this.vault = vault;
         this.monitor = monitor;
         this.observable = observable;
         this.transactionContext = transactionContext;
         this.participantContextService = participantContextService;
+        this.clock = clock;
     }
 
     @Override
     @WithSpan(value = "keypairs.add", kind = SpanKind.INTERNAL)
     public ServiceResult<Void> addKeyPair(String participantContextId, KeyDescriptor keyDescriptor, boolean makeDefault) {
+        var keyMaterial = createKeyMaterial(keyDescriptor);
+        if (keyMaterial.failed()) {
+            return keyMaterial.mapFailure();
+        }
 
         return transactionContext.execute(() -> {
 
-            var result = checkParticipantState(participantContextId, ACTIVATED, CREATED);
-
+            var result = checkParticipantState(participantContextId, ACTIVATED, CREATED)
+                    .compose(v -> checkKeyIdAvailable(participantContextId, keyDescriptor.getKeyId(), null));
             if (result.failed()) {
-                return result.mapEmpty();
+                return result;
             }
 
-            var key = generateOrGetKey(participantContextId, keyDescriptor);
-            if (key.failed()) {
-                return ServiceResult.badRequest(key.getFailureDetail());
-            }
-
-            // check if the new key is not active, and no other active key exists
             if (!keyDescriptor.isActive()) {
-
-                var hasActiveKeys = keyPairResourceStore.query(queryByParticipantContextId(participantContextId).build())
-                        .orElse(failure -> Collections.emptySet())
-                        .stream().filter(kpr -> kpr.getState() == KeyPairState.ACTIVATED.code())
-                        .findAny()
-                        .isEmpty();
-
-                if (!hasActiveKeys) {
-                    monitor.warning("Participant '%s' has no active key pairs, and adding an inactive one will prevent the participant from becoming operational.");
-                }
+                warnIfNoActiveKeyPair(participantContextId);
             }
 
-            var newResource = KeyPairResource.Builder.newInstance()
-                    .usage(keyDescriptor.getUsage())
-                    .id(keyDescriptor.getResourceId())
-                    .keyId(keyDescriptor.getKeyId())
-                    .state(keyDescriptor.isActive() ? KeyPairState.ACTIVATED : KeyPairState.CREATED)
-                    .isDefaultPair(makeDefault)
-                    .privateKeyAlias(keyDescriptor.getPrivateKeyAlias())
-                    .serializedPublicKey(key.getContent())
-                    .timestamp(Instant.now().toEpochMilli())
-                    .participantContextId(participantContextId)
-                    .keyContext(keyDescriptor.getType())
-                    .build();
-
-            return ServiceResult.from(keyPairResourceStore.create(newResource))
-                    .onSuccess(v -> observable.invokeForEach(l -> l.added(newResource, keyDescriptor.getType())))
-                    .compose(v -> {
-                        if (keyDescriptor.isActive()) {
-                            return activateKeyPair(newResource);
-                        }
-                        return success();
-                    });
+            // a failure is returned rather than thrown, so that the caller decides whether a surrounding transaction, e.g. the
+            // one that creates the participant context, is rolled back. Nothing is written to the database when it happens.
+            return storePrivateKey(participantContextId, keyDescriptor, keyMaterial.getContent())
+                    .compose(newKey -> createKeyPair(newKey, makeDefault))
+                    .onSuccess(this::announceAdded)
+                    .mapEmpty();
         });
+    }
+
+    @Override
+    public void discardKeyMaterial(String participantContextId, KeyDescriptor keyDescriptor) {
+        // only the private key of a key pair that is generated here is stored in the vault, c.f. storePrivateKey
+        if (keyDescriptor.getKeyGeneratorParams() != null) {
+            discardPrivateKey(participantContextId, keyDescriptor.getPrivateKeyAlias());
+        }
     }
 
     @Override
     public ServiceResult<Void> rotateKeyPair(String oldId, @Nullable KeyDescriptor newKeyDesc, long duration) {
-        return transactionContext.execute(() -> {
-            var oldKey = findById(oldId);
-            if (oldKey == null) {
-                return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(oldId));
-            }
-
-            var participantContextId = oldKey.getParticipantContextId();
-            boolean wasDefault = oldKey.isDefaultPair();
-
-            // deactivate the old key
-            var oldAlias = oldKey.getPrivateKeyAlias();
-            vault.deleteSecret(oldKey.getParticipantContextId(), oldAlias);
-            oldKey.rotate(duration);
-            var updateResult = ServiceResult.from(keyPairResourceStore.update(oldKey))
-                    .onSuccess(v -> observable.invokeForEach(l -> l.rotated(oldKey, newKeyDesc)));
-
-            if (newKeyDesc != null) {
-                return updateResult.compose(v -> addKeyPair(participantContextId, newKeyDesc, wasDefault));
-            }
+        if (newKeyDesc == null) {
             monitor.warning("Rotating keys without a successor key may leave the participant without an active keypair.");
-            return updateResult;
-        });
+        }
+        // a rotated key stays in the DID document, so its successor cannot have the same key ID
+        return replaceKeyPair(oldId, newKeyDesc, false, oldKey -> oldKey.rotate(duration), (listener, oldKey) -> listener.rotated(oldKey, newKeyDesc));
     }
 
     @Override
     public ServiceResult<Void> revokeKey(String id, @Nullable KeyDescriptor newKeyDesc) {
-        return transactionContext.execute(() -> {
-            var oldKey = findById(id);
-            if (oldKey == null) {
-                return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(id));
-            }
-
-            var participantContextId = oldKey.getParticipantContextId();
-            boolean wasDefault = oldKey.isDefaultPair();
-
-            // deactivate the old key
-            var oldAlias = oldKey.getPrivateKeyAlias();
-            vault.deleteSecret(oldKey.getParticipantContextId(), oldAlias);
-            oldKey.revoke();
-            var updateResult = ServiceResult.from(keyPairResourceStore.update(oldKey))
-                    .onSuccess(v -> observable.invokeForEach(l -> l.revoked(oldKey, newKeyDesc)));
-
-            if (newKeyDesc != null) {
-                return updateResult.compose(v -> addKeyPair(participantContextId, newKeyDesc, wasDefault));
-            }
+        if (newKeyDesc == null) {
             monitor.warning("Revoking keys without a successor key may leave the participant without an active keypair.");
-            return updateResult;
-        });
+        }
+        // a revoked key is removed from the DID document, so its successor may have the same key ID
+        return replaceKeyPair(id, newKeyDesc, true, KeyPairResource::revoke, (listener, oldKey) -> listener.revoked(oldKey, newKeyDesc));
     }
 
     @Override
@@ -191,6 +149,10 @@ public class KeyPairServiceImpl implements KeyPairService, EventSubscriber {
             var existingKeyPair = findById(keyPairResourceId);
             if (existingKeyPair == null) {
                 return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(keyPairResourceId));
+            }
+            if (existingKeyPair.getState() == KeyPairState.ACTIVATED.code()) {
+                // the key pair is in the DID document already, activating it again must not add it a second time
+                return success();
             }
 
             return activateKeyPair(existingKeyPair);
@@ -248,18 +210,15 @@ public class KeyPairServiceImpl implements KeyPairService, EventSubscriber {
      * @return {@link ServiceResult#success()} if the participant context exists, and is in one of the allowed states, a failure otherwise.
      */
     private ServiceResult<Void> checkParticipantState(String participantContextId, ParticipantContextState... allowedStates) {
-        var result = ServiceResult.from(participantContextService.query(queryByParticipantContextId(participantContextId).build()))
-                .compose(list -> list.stream().findFirst()
-                        .map(pc -> {
-                            var state = pc.getStateAsEnum();
-                            if (!Arrays.asList(allowedStates).contains(state)) {
-                                return ServiceResult.badRequest("To add a key pair, the ParticipantContext with ID '%s' must be in state %s or %s but was %s."
-                                        .formatted(participantContextId, ACTIVATED, CREATED, state));
-                            }
-                            return success();
-                        })
-                        .orElse(ServiceResult.notFound("No ParticipantContext with ID '%s' was found.".formatted(participantContextId))));
-        return result.mapEmpty();
+        return ServiceResult.from(participantContextService.findById(participantContextId))
+                .compose(participantContext -> {
+                    var state = participantContext.getStateAsEnum();
+                    if (!Arrays.asList(allowedStates).contains(state)) {
+                        return ServiceResult.badRequest("To add a key pair, the ParticipantContext with ID '%s' must be in state %s or %s but was %s."
+                                .formatted(participantContextId, ACTIVATED, CREATED, state));
+                    }
+                    return success();
+                });
     }
 
     private @NotNull ServiceResult<Void> activateKeyPair(KeyPairResource existingKeyPair) {
@@ -294,28 +253,327 @@ public class KeyPairServiceImpl implements KeyPairService, EventSubscriber {
         });
     }
 
+    /**
+     * A key ID identifies the verification method of its key pair in the DID document, so it must not be shared with another
+     * key pair of the participant context that is, or may become, part of the DID document, i.e. one that is not revoked.
+     *
+     * @param exceptKeyPairId the ID of a key pair that is about to be revoked, so that its key ID may be reused, or null
+     * @return A successful result if the key ID is available, or an error result otherwise
+     */
+    private ServiceResult<Void> checkKeyIdAvailable(String participantContextId, String keyId, @Nullable String exceptKeyPairId) {
+        var keyIdForm = checkKeyIdForm(participantContextId, keyId);
+        if (keyIdForm.failed()) {
+            return keyIdForm;
+        }
+        var query = queryByParticipantContextId(participantContextId)
+                .filter(new Criterion("keyId", "=", keyId))
+                .build();
+        var existingKeyPairs = keyPairResourceStore.query(query);
+        if (existingKeyPairs.failed()) {
+            return ServiceResult.fromFailure(existingKeyPairs);
+        }
+        var inUse = existingKeyPairs.getContent().stream()
+                .filter(keyPair -> !keyPair.getId().equals(exceptKeyPairId))
+                .anyMatch(keyPair -> keyPair.getState() != KeyPairState.REVOKED.code());
+        return inUse
+                ? ServiceResult.conflict("A key pair with key ID '%s' already exists for participant context '%s'.".formatted(keyId, participantContextId))
+                : success();
+    }
+
+    /**
+     * Checks that the key ID is a DID URL of the participant's DID, c.f. {@link KeyIdValidator}.
+     */
+    private ServiceResult<Void> checkKeyIdForm(String participantContextId, String keyId) {
+        return ServiceResult.from(participantContextService.findById(participantContextId))
+                .compose(participantContext -> new KeyIdValidator(participantContext.getIdentity()).validate(keyId)
+                        .flatMap(result -> result.succeeded() ? success() : ServiceResult.badRequest(result.getFailureDetail())));
+    }
+
     private KeyPairResource findById(String oldId) {
         var q = QuerySpec.Builder.newInstance()
                 .filter(new Criterion("id", "=", oldId)).build();
         return keyPairResourceStore.query(q).map(list -> list.stream().findFirst().orElse(null)).orElse(f -> null);
     }
 
-    private Result<String> generateOrGetKey(String participantContextId, KeyDescriptor keyDescriptor) {
-        String publicKeySerialized;
-        if (keyDescriptor.getKeyGeneratorParams() != null) {
-            var keyPair = KeyPairGenerator.generateKeyPair(keyDescriptor.getKeyGeneratorParams());
-            if (keyPair.failed()) {
-                return keyPair.mapFailure();
-            }
-            var privateJwk = CryptoConverter.createJwk(keyPair.getContent(), keyDescriptor.getKeyId());
-            publicKeySerialized = privateJwk.toPublicJWK().toJSONString();
-            vault.storeSecret(participantContextId, keyDescriptor.getPrivateKeyAlias(), privateJwk.toJSONString());
-        } else {
-            // either take the public key from the JWK structure or the PEM field
-            publicKeySerialized = Optional.ofNullable(keyDescriptor.getPublicKeyJwk())
-                    .map(m -> CryptoConverter.create(m).toJSONString())
-                    .orElseGet(() -> keyDescriptor.getPublicKeyPem().replace("\\n", "\n"));
+    /**
+     * Takes a key pair out of use, by rotating or revoking it, and adds its successor, if one is given.
+     * <p>
+     * The vault is not part of the transaction, so its changes are ordered around it:
+     * <ul>
+     *     <li>The successor's private key is stored before anything is written to the database, and before any event takes
+     *     locks, e.g. on the DID document. It is deleted again if the successor is not added after all.</li>
+     *     <li>The successor and the old key pair are written in the same transaction, which is rolled back if either of them
+     *     fails, so that the old key pair is never taken out of use without its successor.</li>
+     *     <li>The events are only emitted once both are written, the old key pair's first: a revoked key pair is removed
+     *     from the DID document, and its successor may have the same key ID.</li>
+     *     <li>The old private key is only deleted from the vault once the transaction is completed, so that a failure leaves
+     *     the old key pair usable.</li>
+     * </ul>
+     *
+     * @param successorMayReuseKeyId whether the successor may have the key ID of the old key pair
+     * @param takeOutOfUse           rotates or revokes the old key pair
+     * @param announce               emits the event about the old key pair
+     */
+    private ServiceResult<Void> replaceKeyPair(String oldId, @Nullable KeyDescriptor successorDescriptor, boolean successorMayReuseKeyId,
+                                               Consumer<KeyPairResource> takeOutOfUse, BiConsumer<KeyPairEventListener, KeyPairResource> announce) {
+        var successorKeyMaterial = successorDescriptor == null ? null : createKeyMaterial(successorDescriptor);
+        if (successorKeyMaterial != null && successorKeyMaterial.failed()) {
+            return successorKeyMaterial.mapFailure();
         }
-        return Result.success(publicKeySerialized);
+
+        ServiceResult<Replacement> result;
+        try {
+            result = transactionContext.execute(() -> {
+                var oldKey = findById(oldId);
+                if (oldKey == null) {
+                    return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(oldId));
+                }
+                // the private key of a key pair that was rotated or revoked before is deleted already, and that of an imported
+                // key pair is not owned by IdentityHub: its alias may refer to any secret in the vault
+                var replacement = new Replacement(oldKey, oldKey.isPrivateKeyManaged() && !wasTakenOutOfUse(oldKey));
+                // the successor takes over the default flag, which is reset when the old key pair is taken out of use
+                var wasDefault = oldKey.isDefaultPair();
+                takeOutOfUse.accept(oldKey);
+
+                if (successorDescriptor == null) {
+                    return ServiceResult.from(keyPairResourceStore.update(oldKey))
+                            .onSuccess(v -> observable.invokeForEach(l -> announce.accept(l, oldKey)))
+                            .map(v -> replacement);
+                }
+
+                // the successor is checked before anything is written, so that a rejected successor does not leave the old
+                // key pair out of use
+                var participantContextId = oldKey.getParticipantContextId();
+                var check = checkParticipantState(participantContextId, ACTIVATED, CREATED)
+                        .compose(v -> checkKeyIdAvailable(participantContextId, successorDescriptor.getKeyId(), successorMayReuseKeyId ? oldKey.getId() : null));
+                if (check.failed()) {
+                    return check.mapFailure();
+                }
+
+                return storePrivateKey(participantContextId, successorDescriptor, successorKeyMaterial.getContent())
+                        .compose(newKey -> writeReplacement(oldKey, newKey, wasDefault))
+                        .onSuccess(successor -> {
+                            // the outgoing old key pair is announced first: a revoked key pair is removed from the DID document, and
+                            // its successor may have the same key ID
+                            observable.invokeForEach(l -> announce.accept(l, oldKey));
+                            announceAdded(successor);
+                            if (!successorDescriptor.isActive()) {
+                                warnIfNoActiveKeyPair(participantContextId);
+                            }
+                        })
+                        .map(v -> replacement);
+            });
+        } catch (RollbackException e) {
+            return e.failure();
+        }
+
+        return result
+                .onSuccess(replacement -> {
+                    if (replacement.deletePrivateKey()) {
+                        deletePrivateKey(replacement.oldKey());
+                    }
+                })
+                .mapEmpty();
+    }
+
+    /**
+     * Writes the old key pair, which was taken out of use, and its successor. The old key pair is written first, because
+     * the successor may have its key ID, and only one key pair per key ID may be in use. Once the old key pair is written, a failure throws a
+     * {@link RollbackException}, because the transaction is only rolled back when an exception is thrown.
+     */
+    private ServiceResult<KeyPairResource> writeReplacement(KeyPairResource oldKey, NewKey newKey, boolean makeDefault) {
+        StoreResult<Void> updateResult;
+        try {
+            updateResult = keyPairResourceStore.update(oldKey);
+        } catch (RuntimeException e) {
+            discardPrivateKey(newKey);
+            throw e;
+        }
+        if (updateResult.failed()) {
+            discardPrivateKey(newKey);
+            return ServiceResult.fromFailure(updateResult);
+        }
+
+        var successor = createKeyPair(newKey, makeDefault);
+        if (successor.failed()) {
+            throw new RollbackException(successor.mapFailure());
+        }
+        return successor;
+    }
+
+    /**
+     * Generates the key pair, or takes the supplied public key, of a key pair that is about to be added. Generating a key
+     * takes a while, so this happens before the transaction is opened.
+     */
+    private ServiceResult<KeyMaterial> createKeyMaterial(KeyDescriptor keyDescriptor) {
+        if (keyDescriptor.getKeyGeneratorParams() == null) {
+            // either take the public key from the JWK structure or the PEM field. Only the public key is published, a JWK
+            // that contains private key material is rejected rather than stripped, because that key must be considered leaked.
+            if (keyDescriptor.getPublicKeyJwk() != null) {
+                var publicJwk = PublicKeyJwk.parse(keyDescriptor.getPublicKeyJwk());
+                return publicJwk.succeeded()
+                        ? success(new KeyMaterial(publicJwk.getContent().toJSONString(), null))
+                        : ServiceResult.badRequest(publicJwk.getFailureDetail());
+            }
+            return success(new KeyMaterial(keyDescriptor.getPublicKeyPem().replace("\\n", "\n"), null));
+        }
+
+        var keyPair = KeyPairGenerator.generateKeyPair(keyDescriptor.getKeyGeneratorParams());
+        if (keyPair.failed()) {
+            return ServiceResult.badRequest(keyPair.getFailureDetail());
+        }
+        var privateJwk = CryptoConverter.createJwk(keyPair.getContent(), keyDescriptor.getKeyId());
+        return success(new KeyMaterial(privateJwk.toPublicJWK().toJSONString(), privateJwk));
+    }
+
+    /**
+     * Stores the private key of a key pair that is generated here. The private key of a key pair whose public key is
+     * supplied was stored in the vault beforehand.
+     * <p>
+     * The vault is not part of the transaction, so this happens before anything is written to the database, and the private
+     * key is deleted again if the key pair is not added after all, c.f. {@link #discardPrivateKey(NewKey)}. An existing
+     * secret is never overwritten: it may be the private key of another key pair, or any other secret of the participant
+     * context.
+     */
+    private ServiceResult<NewKey> storePrivateKey(String participantContextId, KeyDescriptor keyDescriptor, KeyMaterial keyMaterial) {
+        if (keyMaterial.privateJwk() == null) {
+            return success(new NewKey(participantContextId, keyDescriptor, keyMaterial.publicKeySerialized(), false));
+        }
+
+        var alias = keyDescriptor.getPrivateKeyAlias();
+        if (vault.resolveSecret(participantContextId, alias) != null) {
+            return ServiceResult.conflict("A secret with alias '%s' already exists for participant context '%s'.".formatted(alias, participantContextId));
+        }
+
+        var storeResult = vault.storeSecret(participantContextId, alias, keyMaterial.privateJwk().toJSONString());
+        if (storeResult.failed()) {
+            return ServiceResult.unexpected("Failed to store the private key with alias '%s': %s".formatted(alias, storeResult.getFailureDetail()));
+        }
+        return success(new NewKey(participantContextId, keyDescriptor, keyMaterial.publicKeySerialized(), true));
+    }
+
+    /**
+     * Writes a new key pair. If that fails, its private key is deleted from the vault again.
+     */
+    private ServiceResult<KeyPairResource> createKeyPair(NewKey newKey, boolean makeDefault) {
+        var keyDescriptor = newKey.descriptor();
+        var keyPair = KeyPairResource.Builder.newInstance()
+                .usage(keyDescriptor.getUsage())
+                .id(keyDescriptor.getResourceId())
+                .keyId(keyDescriptor.getKeyId())
+                .state(keyDescriptor.isActive() ? KeyPairState.ACTIVATED : KeyPairState.CREATED)
+                .isDefaultPair(makeDefault)
+                .privateKeyAlias(keyDescriptor.getPrivateKeyAlias())
+                .privateKeyManaged(newKey.privateKeyStored())
+                .serializedPublicKey(newKey.publicKeySerialized())
+                .timestamp(clock.millis())
+                .participantContextId(newKey.participantContextId())
+                .keyContext(keyDescriptor.getType())
+                .build();
+
+        StoreResult<Void> createResult;
+        try {
+            createResult = keyPairResourceStore.create(keyPair);
+        } catch (RuntimeException e) {
+            discardPrivateKey(newKey);
+            throw e;
+        }
+        if (createResult.failed()) {
+            discardPrivateKey(newKey);
+            return ServiceResult.fromFailure(createResult);
+        }
+        return success(keyPair);
+    }
+
+    private void announceAdded(KeyPairResource keyPair) {
+        observable.invokeForEach(l -> {
+            l.added(keyPair, keyPair.getKeyContext());
+            // downstream services only take up an active key pair, e.g. into the DID document, once it is announced as activated
+            if (keyPair.getState() == KeyPairState.ACTIVATED.code()) {
+                l.activated(keyPair, keyPair.getKeyContext());
+            }
+        });
+    }
+
+    private void warnIfNoActiveKeyPair(String participantContextId) {
+        var hasActiveKeyPair = keyPairResourceStore.query(queryByParticipantContextId(participantContextId).build())
+                .orElse(failure -> Collections.emptySet())
+                .stream()
+                .anyMatch(kpr -> kpr.getState() == KeyPairState.ACTIVATED.code());
+
+        if (!hasActiveKeyPair) {
+            monitor.warning("Participant '%s' has no active key pairs, and adding an inactive one will prevent the participant from becoming operational."
+                    .formatted(participantContextId));
+        }
+    }
+
+    private boolean wasTakenOutOfUse(KeyPairResource keyPair) {
+        return keyPair.getState() == KeyPairState.ROTATED.code() || keyPair.getState() == KeyPairState.REVOKED.code();
+    }
+
+    /**
+     * Deletes the private key of a key pair that is not added after all.
+     */
+    private void discardPrivateKey(NewKey newKey) {
+        if (newKey.privateKeyStored()) {
+            discardPrivateKey(newKey.participantContextId(), newKey.descriptor().getPrivateKeyAlias());
+        }
+    }
+
+    private void discardPrivateKey(String participantContextId, String alias) {
+        vault.deleteSecret(participantContextId, alias)
+                .onFailure(f -> monitor.warning("Failed to delete the private key '%s' of a key pair that was not added, it must be deleted manually: %s"
+                        .formatted(alias, f.getFailureDetail())));
+    }
+
+    /**
+     * Deletes the private key of a key pair that was taken out of use. This happens once the transaction is completed, so
+     * a failure leaves the private key in the vault, where it is never used again.
+     */
+    private void deletePrivateKey(KeyPairResource keyPair) {
+        vault.deleteSecret(keyPair.getParticipantContextId(), keyPair.getPrivateKeyAlias())
+                .onFailure(f -> monitor.warning("Failed to delete the private key '%s' of key pair '%s', it must be deleted manually: %s"
+                        .formatted(keyPair.getPrivateKeyAlias(), keyPair.getId(), f.getFailureDetail())));
+    }
+
+    /**
+     * The key material of a key pair that is about to be added, before it is stored.
+     *
+     * @param privateJwk the private key of a key pair that is generated here, or null if only its public key is supplied
+     */
+    private record KeyMaterial(String publicKeySerialized, @Nullable JWK privateJwk) {
+    }
+
+    /**
+     * The key material of a key pair that is about to be added.
+     *
+     * @param privateKeyStored whether its private key was stored in the vault here, and must be deleted again if the key pair is not added
+     */
+    private record NewKey(String participantContextId, KeyDescriptor descriptor, String publicKeySerialized, boolean privateKeyStored) {
+    }
+
+    /**
+     * A key pair that was taken out of use.
+     *
+     * @param deletePrivateKey whether its private key is still in the vault
+     */
+    private record Replacement(KeyPairResource oldKey, boolean deletePrivateKey) {
+    }
+
+    /**
+     * Rolls back a replacement of a key pair that could not be written completely, and carries its failure out of the
+     * transaction.
+     */
+    private static class RollbackException extends EdcException {
+        private final ServiceResult<Void> failure;
+
+        RollbackException(ServiceResult<Void> failure) {
+            super(failure.getFailureDetail());
+            this.failure = failure;
+        }
+
+        <T> ServiceResult<T> failure() {
+            return failure.mapFailure();
+        }
     }
 }

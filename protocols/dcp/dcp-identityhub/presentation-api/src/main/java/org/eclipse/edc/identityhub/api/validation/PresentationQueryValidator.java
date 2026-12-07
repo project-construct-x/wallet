@@ -16,12 +16,15 @@ package org.eclipse.edc.identityhub.api.validation;
 
 import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
+import jakarta.json.JsonString;
 import jakarta.json.JsonValue;
 import org.eclipse.edc.iam.decentralizedclaims.spi.model.PresentationQueryMessage;
 import org.eclipse.edc.jsonld.spi.JsonLdKeywords;
 import org.eclipse.edc.jsonld.spi.JsonLdNamespace;
 import org.eclipse.edc.validator.spi.ValidationResult;
 import org.eclipse.edc.validator.spi.Validator;
+
+import java.util.Arrays;
 
 import static org.eclipse.edc.iam.decentralizedclaims.spi.model.PresentationQueryMessage.PRESENTATION_QUERY_MESSAGE_DEFINITION_TERM;
 import static org.eclipse.edc.iam.decentralizedclaims.spi.model.PresentationQueryMessage.PRESENTATION_QUERY_MESSAGE_SCOPE_TERM;
@@ -31,14 +34,19 @@ import static org.eclipse.edc.validator.spi.Violation.violation;
 
 /**
  * Validates, that a JsonObject representing a {@link PresentationQueryMessage} contains <em>either</em> a {@code scope} property,
- * <em>or</em> a {@code presentationDefinition} query.
+ * <em>or</em> a {@code presentationDefinition} query. Every scope must be a string that is not blank, and there must be
+ * no more than a maximum number of scopes. Like the {@code PresentationQueryMessage} transformer, it treats each
+ * space-separated part of a scope string as one scope, so a scope string must not have an empty part, as left by a
+ * leading, trailing or repeated space.
  */
 public class PresentationQueryValidator implements Validator<JsonObject> {
 
     private final JsonLdNamespace namespace;
+    private final int maxScopes;
 
-    public PresentationQueryValidator(JsonLdNamespace namespace) {
+    public PresentationQueryValidator(JsonLdNamespace namespace, int maxScopes) {
         this.namespace = namespace;
+        this.maxScopes = maxScopes;
     }
 
     @Override
@@ -58,7 +66,44 @@ public class PresentationQueryValidator implements Validator<JsonObject> {
             return failure(violation("Must contain either a non-null, non-empty 'scopes' property or a non-empty 'presentationDefinition' property, not both.", null));
         }
 
+        if (scope instanceof JsonArray scopes) {
+            for (var i = 0; i < scopes.size(); i++) {
+                var scopeString = scopeString(scopes.get(i));
+                if (scopeString == null) {
+                    return failure(violation("Scope at index %d is not a string, or is blank.".formatted(i), PRESENTATION_QUERY_MESSAGE_SCOPE_TERM));
+                }
+                if (Arrays.asList(scopeString.split(" ", -1)).contains("")) {
+                    return failure(violation("Scope at index %d has an empty space-separated part.".formatted(i), PRESENTATION_QUERY_MESSAGE_SCOPE_TERM));
+                }
+            }
+        }
+
+        var scopeCount = countScopes(scope);
+        if (scopeCount > maxScopes) {
+            return failure(violation("Must not contain more than %d scopes, but contained %d.".formatted(maxScopes, scopeCount), PRESENTATION_QUERY_MESSAGE_SCOPE_TERM));
+        }
+
         return success();
+    }
+
+    private long countScopes(JsonValue scope) {
+        if (!(scope instanceof JsonArray scopes)) {
+            return 0;
+        }
+        return scopes.stream()
+                .map(this::scopeString)
+                .mapToLong(scopeString -> scopeString.split(" ").length)
+                .sum();
+    }
+
+    /**
+     * Returns the string of an expanded scope value, or null if it is not a string or is blank.
+     */
+    private String scopeString(JsonValue entry) {
+        if (entry instanceof JsonObject object && object.get(JsonLdKeywords.VALUE) instanceof JsonString string && !string.getString().isBlank()) {
+            return string.getString();
+        }
+        return null;
     }
 
     /**
@@ -73,12 +118,14 @@ public class PresentationQueryValidator implements Validator<JsonObject> {
             if (jsonArray.isEmpty()) {
                 return true;
             }
-            value = jsonArray.get(0).asJsonObject().get(JsonLdKeywords.VALUE);
-
-            if (value.getValueType() == JsonValue.ValueType.NULL) {
-                return true;
+            if (!(jsonArray.get(0) instanceof JsonObject first)) {
+                return false;
             }
-            return isNullObject(value);
+            var firstValue = first.get(JsonLdKeywords.VALUE);
+            if (firstValue == null) {
+                return false;
+            }
+            return firstValue.getValueType() == JsonValue.ValueType.NULL || isNullObject(firstValue);
         }
         return value == null || (value instanceof JsonObject jsonObject && jsonObject.isEmpty());
     }

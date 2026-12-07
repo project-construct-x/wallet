@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
@@ -41,9 +42,16 @@ import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantResource.filterByParticipantContextId;
 import static org.eclipse.edc.web.spi.exception.ServiceResultHandler.exceptionMapper;
 
+/**
+ * Serves the {@link IssuerCredentialDefinitionAdminApi} under
+ * {@code /v1/participants/{participantContextId}/credentialdefinitions}. The endpoints require the
+ * {@code issuer-admin-api:credentialdefinitions:read} or {@code issuer-admin-api:credentialdefinitions:write} scope,
+ * and access to the credential definitions of that participant context is authorized by the
+ * {@link AuthorizationService}.
+ */
 @Consumes(APPLICATION_JSON)
 @Produces(APPLICATION_JSON)
-@Path(Versions.UNSTABLE + "/participants/{participantContextId}/credentialdefinitions")
+@Path(Versions.STABLE + "/participants/{participantContextId}/credentialdefinitions")
 public class IssuerCredentialDefinitionAdminApiController implements IssuerCredentialDefinitionAdminApi {
 
     private final AuthorizationService authorizationService;
@@ -61,7 +69,7 @@ public class IssuerCredentialDefinitionAdminApiController implements IssuerCrede
     public Response createCredentialDefinition(@PathParam("participantContextId") String participantContextId, CredentialDefinitionDto definitionDto, @Context SecurityContext context) {
         return authorizationService.authorize(context, participantContextId, participantContextId, IdentityHubParticipantContext.class)
                 .compose(u -> credentialDefinitionService.createCredentialDefinition(definitionDto.toCredentialDefinition(participantContextId)))
-                .map(v -> Response.created(URI.create(Versions.UNSTABLE + "/participants/%s/credentialdefinitions/%s".formatted(participantContextId, definitionDto.getId()))).build())
+                .map(v -> Response.created(URI.create(Versions.STABLE + "/participants/%s/credentialdefinitions/%s".formatted(participantContextId, definitionDto.getId()))).build())
                 .orElseThrow(exceptionMapper(CredentialDefinition.class, definitionDto.getId()));
     }
 
@@ -81,7 +89,7 @@ public class IssuerCredentialDefinitionAdminApiController implements IssuerCrede
     @Override
     public CredentialDefinition getCredentialDefinitionById(@PathParam("participantContextId") String participantContextId, @PathParam("credentialDefinitionId") String credentialDefinitionId, @Context SecurityContext context) {
         return authorizationService.authorize(context, participantContextId, credentialDefinitionId, CredentialDefinition.class)
-                .compose(u -> credentialDefinitionService.findCredentialDefinitionById(credentialDefinitionId))
+                .compose(u -> credentialDefinitionService.findCredentialDefinitionById(participantContextId, credentialDefinitionId))
                 .orElseThrow(exceptionMapper(CredentialDefinition.class, credentialDefinitionId));
     }
 
@@ -105,7 +113,7 @@ public class IssuerCredentialDefinitionAdminApiController implements IssuerCrede
     @Override
     public void deleteCredentialDefinitionById(@PathParam("participantContextId") String participantContextId, @PathParam("credentialDefinitionId") String credentialDefinitionId, @Context SecurityContext context) {
         authorizationService.authorize(context, participantContextId, credentialDefinitionId, CredentialDefinition.class)
-                .compose(u -> credentialDefinitionService.deleteCredentialDefinition(credentialDefinitionId))
+                .compose(u -> credentialDefinitionService.deleteCredentialDefinition(participantContextId, credentialDefinitionId))
                 .orElseThrow(exceptionMapper(CredentialDefinition.class, credentialDefinitionId));
     }
 }

@@ -14,14 +14,14 @@
 
 package org.eclipse.edc.iam.decentralizedclaims.sts.service;
 
-import org.eclipse.edc.iam.decentralizedclaims.sts.spi.model.StsAccount;
-import org.eclipse.edc.iam.decentralizedclaims.sts.spi.service.StsAccountService;
 import org.eclipse.edc.identityhub.spi.keypair.KeyPairService;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairResource;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairState;
+import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipantContextService;
+import org.eclipse.edc.identityhub.spi.participantcontext.model.IdentityHubParticipantContext;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyPairUsage;
+import org.eclipse.edc.participantcontext.spi.types.ParticipantContextState;
 import org.eclipse.edc.spi.iam.TokenRepresentation;
-import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.result.Result;
 import org.eclipse.edc.spi.result.ServiceResult;
 import org.eclipse.edc.token.spi.KeyIdDecorator;
@@ -33,7 +33,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import java.time.Clock;
-import java.util.List;
 import java.util.Map;
 
 import static com.nimbusds.jwt.JWTClaimNames.AUDIENCE;
@@ -46,6 +45,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
@@ -53,21 +53,15 @@ class EmbeddedSecureTokenServiceTest {
     public static final String TEST_PRIVATEKEY_ID = "test-privatekey-id";
     public static final String TEST_PARTICIPANT = "test-participant";
     private final TokenGenerationService tokenGenerationService = mock();
-    private final StsAccountService stsAccountService = mock();
     private final KeyPairService keyPairService = mock();
-    private final EmbeddedSecureTokenService sts = new EmbeddedSecureTokenService(new NoopTransactionContext(), 10 * 60, tokenGenerationService, Clock.systemUTC(), stsAccountService, keyPairService);
+    private final IdentityHubParticipantContextService participantContextService = mock();
+    private final EmbeddedSecureTokenService sts = new EmbeddedSecureTokenService(new NoopTransactionContext(), 10 * 60, tokenGenerationService, Clock.systemUTC(),
+            keyPairService, participantContextService);
 
     @BeforeEach
     void setup() {
-        when(stsAccountService.queryAccounts(any(QuerySpec.class))).thenReturn(
-                List.of(StsAccount.Builder.newInstance()
-                        .id("key-pair-id")
-                        .clientId(TEST_PRIVATEKEY_ID)
-                        .secretAlias(TEST_PARTICIPANT + "-alias")
-                        .name(TEST_PARTICIPANT)
-                        .participantContextId(TEST_PARTICIPANT)
-                        .did("did:web:" + TEST_PARTICIPANT)
-                        .build()));
+        when(participantContextService.getParticipantContext(TEST_PARTICIPANT)).thenReturn(success(createParticipantContext(ParticipantContextState.ACTIVATED)));
+        when(participantContextService.rejectIfDeactivated(any())).thenCallRealMethod();
 
         when(keyPairService.getActiveKeyPairForUsage(eq(TEST_PARTICIPANT), eq(KeyPairUsage.TOKEN_SIGNING)))
                 .thenReturn(success(createKeyPair()));
@@ -75,6 +69,16 @@ class EmbeddedSecureTokenServiceTest {
         when(keyPairService.getActiveKeyPairForUsage(eq(TEST_PARTICIPANT), eq(KeyPairUsage.TOKEN_SIGNING)))
                 .thenReturn(success(createKeyPair()));
 
+    }
+
+    @Test
+    void createToken_whenParticipantContextDeactivated_shouldFail() {
+        when(participantContextService.getParticipantContext(TEST_PARTICIPANT)).thenReturn(success(createParticipantContext(ParticipantContextState.DEACTIVATED)));
+
+        var result = sts.createToken(TEST_PARTICIPANT, Map.of(), null);
+
+        assertThat(result.failed()).isTrue();
+        verifyNoInteractions(tokenGenerationService);
     }
 
     @Test
@@ -174,16 +178,6 @@ class EmbeddedSecureTokenServiceTest {
     }
 
     @Test
-    void createToken_whenStsAccountNotfound_expectFailure() {
-        when(stsAccountService.queryAccounts(any(QuerySpec.class))).thenReturn(List.of());
-
-        var result = sts.createToken(TEST_PARTICIPANT, Map.of(), null);
-        assertThat(result).isFailed()
-                .detail()
-                .isEqualTo("No account found for participantContextId 'test-participant'");
-    }
-
-    @Test
     void createToken_whenKeyPairNotFound_expectFailure() {
         var token = TokenRepresentation.Builder.newInstance().token("test").build();
         when(keyPairService.getActiveKeyPairForUsage(eq(TEST_PARTICIPANT), eq(KeyPairUsage.TOKEN_SIGNING)))
@@ -207,6 +201,15 @@ class EmbeddedSecureTokenServiceTest {
                 .privateKeyAlias(TEST_PRIVATEKEY_ID)
                 .serializedPublicKey("JWK-GOES-HERE")
                 .state(KeyPairState.ACTIVATED)
+                .build();
+    }
+
+    private IdentityHubParticipantContext createParticipantContext(ParticipantContextState state) {
+        return IdentityHubParticipantContext.Builder.newInstance()
+                .id(TEST_PARTICIPANT)
+                .did("did:web:" + TEST_PARTICIPANT)
+                .apiTokenAlias("api-token-alias")
+                .state(state)
                 .build();
     }
 }

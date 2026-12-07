@@ -24,17 +24,13 @@ dependencies {
     api(project(":spi:verifiable-credential-spi"))
     api(project(":spi:issuerservice:issuerservice-issuance-spi"))
     api(project(":protocols:dcp:dcp-spi"))
-    api(libs.edc.spi.jsonld)
-    api(libs.edc.spi.jwt)
     api(libs.edc.spi.core)
-    implementation(libs.edc.spi.web)
     implementation(libs.edc.spi.dcp)
-    implementation(libs.edc.lib.jerseyproviders)
-    implementation(libs.edc.lib.transform)
+    implementation(libs.edc.lib.core)
     implementation(libs.edc.dcp.transform)
-    implementation(libs.edc.lib.validator)
     implementation(project(":protocols:dcp:dcp-transform-lib"))
     implementation(project(":protocols:dcp:dcp-validation-lib"))
+    implementation(project(":core:lib:common-lib"))
     implementation(libs.jakarta.rsApi)
     testImplementation(libs.edc.junit)
     testImplementation(libs.edc.jsonld)
@@ -45,6 +41,6 @@ dependencies {
 
 edcBuild {
     swagger {
-        apiGroup.set("issuer-api")
+        apiGroup("issuer-api")
     }
 }

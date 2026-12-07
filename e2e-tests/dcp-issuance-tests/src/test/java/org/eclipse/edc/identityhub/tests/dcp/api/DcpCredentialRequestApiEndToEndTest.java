@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
@@ -19,13 +20,12 @@ import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
-import com.nimbusds.jose.jwk.gen.OctetKeyPairGenerator;
 import org.eclipse.edc.iam.did.spi.document.DidDocument;
 import org.eclipse.edc.iam.did.spi.document.Service;
 import org.eclipse.edc.iam.did.spi.resolution.DidPublicKeyResolver;
 import org.eclipse.edc.iam.did.spi.resolution.DidResolverRegistry;
-import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyDescriptor;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.issuerservice.IssuerService;
 import org.eclipse.edc.issuerservice.spi.holder.HolderService;
 import org.eclipse.edc.issuerservice.spi.holder.model.Holder;
@@ -52,6 +52,7 @@ import org.eclipse.edc.validator.spi.ValidationResult;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
@@ -60,7 +61,6 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
 import static com.github.tomakehurst.wiremock.client.WireMock.post;
@@ -69,7 +69,7 @@ import static io.restassured.http.ContentType.JSON;
 import static jakarta.ws.rs.core.HttpHeaders.AUTHORIZATION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
-import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC1_0_JWT;
+import static org.eclipse.edc.iam.did.spi.document.VerificationRelationship.CAPABILITY_INVOCATION;
 import static org.eclipse.edc.identityhub.tests.dcp.TestData.ISSUER_RUNTIME_NAME;
 import static org.eclipse.edc.identityhub.verifiablecredentials.testfixtures.JwtCreationUtil.generateJwt;
 import static org.eclipse.edc.identityhub.verifiablecredentials.testfixtures.VerifiableCredentialTestUtil.generateEcKey;
@@ -85,6 +85,7 @@ public class DcpCredentialRequestApiEndToEndTest {
 
     protected static final DidPublicKeyResolver DID_PUBLIC_KEY_RESOLVER = mock();
     protected static final DidResolverRegistry DID_RESOLVER_REGISTRY = mock();
+    private static final String ISSUER = "issuer";
 
     abstract static class Tests {
 
@@ -127,41 +128,23 @@ public class DcpCredentialRequestApiEndToEndTest {
         }
 
         private static @NotNull String issuanceUrl() {
-            return "/v1beta/participants/%s/credentials".formatted(ISSUER_ID);
-        }
-
-        @NotNull
-        private static KeyDescriptor.Builder createKey() {
-            return KeyDescriptor.Builder.newInstance().keyId("test-key")
-                    .privateKeyAlias("private-alias")
-                    .active(true)
-                    .publicKeyJwk(createJwk());
-        }
-
-
-        private static Map<String, Object> createJwk() {
-            try {
-                return new OctetKeyPairGenerator(Curve.Ed25519)
-                        .generate()
-                        .toJSONObject();
-            } catch (JOSEException e) {
-                throw new RuntimeException(e);
-            }
+            return "/v1/participants/%s/credentials".formatted(ISSUER_ID);
         }
 
         @AfterEach
         void teardown(HolderService holderService, CredentialDefinitionService credentialDefinitionService, AttestationDefinitionService attestationDefinitionService) {
-            holderService.queryHolders(QuerySpec.max()).getContent()
-                    .forEach(p -> holderService.deleteHolder(p.getHolderId()).getContent());
+            holderService.queryHolders(QuerySpec.none()).getContent()
+                    .forEach(p -> holderService.deleteHolder(p.getParticipantContextId(), p.getHolderId()).getContent());
 
-            credentialDefinitionService.queryCredentialDefinitions(QuerySpec.max()).getContent()
-                    .forEach(c -> credentialDefinitionService.deleteCredentialDefinition(c.getId()).getContent());
+            credentialDefinitionService.queryCredentialDefinitions(QuerySpec.none()).getContent()
+                    .forEach(c -> credentialDefinitionService.deleteCredentialDefinition(c.getParticipantContextId(), c.getId()).getContent());
 
-            attestationDefinitionService.queryAttestations(QuerySpec.max()).getContent()
-                    .forEach(a -> attestationDefinitionService.deleteAttestation(a.getId()).getContent());
+            attestationDefinitionService.queryAttestations(QuerySpec.none()).getContent()
+                    .forEach(a -> attestationDefinitionService.deleteAttestation(a.getParticipantContextId(), a.getId()).getContent());
         }
 
         @Test
+        @DisplayName("IS-REQ-01: a valid CredentialRequestMessage from an authorized holder is accepted with 201 and a Location header")
         void requestCredential(IssuerService issuer, HolderService holderService,
                                CredentialDefinitionService credentialDefinitionService,
                                AttestationDefinitionService attestationDefinitionService,
@@ -188,7 +171,7 @@ public class DcpCredentialRequestApiEndToEndTest {
                         .id("attestation-id")
                         .attestationType("Attestation")
                         .configuration(Map.of())
-                        .participantContextId("participantContextId")
+                        .participantContextId(ISSUER_ID)
                         .build();
                 attestationDefinitionService.createAttestation(attestationDefinition);
 
@@ -206,8 +189,8 @@ public class DcpCredentialRequestApiEndToEndTest {
                         .validity(3600)
                         .mapping(new MappingDefinition("participant.name", "credentialSubject.name", true))
                         .rule(new CredentialRuleDefinition("expression", credentialRuleConfiguration))
-                        .participantContextId("participantContextId")
-                        .formatFrom(VC1_0_JWT)
+                        .participantContextId(ISSUER_ID)
+                        .profile("vc11-sl2021/jwt")
                         .build();
 
 
@@ -219,7 +202,7 @@ public class DcpCredentialRequestApiEndToEndTest {
 
                 var attestationSource = mock(AttestationSource.class);
 
-                when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
+                when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
                 when(DID_RESOLVER_REGISTRY.resolve(PARTICIPANT_DID)).thenReturn(Result.success(generateDidDocument(endpoint)));
                 when(ATTESTATION_SOURCE_FACTORY.createSource(refEq(attestationDefinition))).thenReturn(attestationSource);
                 when(attestationSource.execute(any())).thenReturn(Result.success(claims));
@@ -235,7 +218,7 @@ public class DcpCredentialRequestApiEndToEndTest {
                         .extract()
                         .header("Location");
 
-                assertThat(location).contains("/v1beta/participants/%s/requests".formatted(ISSUER_ID));
+                assertThat(location).contains("/v1/participants/%s/requests".formatted(ISSUER_ID));
 
                 var processId = location.substring(location.lastIndexOf('/') + 1);
 
@@ -252,6 +235,18 @@ public class DcpCredentialRequestApiEndToEndTest {
                                 assertThat(process.getHolderPid()).isEqualTo("holderPid");
                             });
                 });
+
+                // the Holder may send the request again, e.g. when it did not receive the response, and learns the
+                // existing issuance process from the Location, so that it can query its status
+                issuer.getIssuerApiEndpoint().baseRequest()
+                        .contentType(JSON)
+                        .header(AUTHORIZATION, generateSiToken())
+                        .body(VALID_CREDENTIAL_REQUEST_MESSAGE)
+                        .post(issuanceUrl())
+                        .then()
+                        .log().ifValidationFails()
+                        .statusCode(409)
+                        .header("Location", location);
             } finally {
                 mockedCredentialService.stop();
             }
@@ -259,6 +254,7 @@ public class DcpCredentialRequestApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("IS-REQ-03: a CredentialRequestMessage missing required fields is rejected with 400")
         void requestCredential_validationError_shouldReturn400(IssuerService issuer) {
             var token = generateSiToken();
 
@@ -274,6 +270,7 @@ public class DcpCredentialRequestApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("TOK-02: a request without an Authorization header is rejected with 401")
         void requestCredential_tokenNotPresent_shouldReturn401(IssuerService issuer) {
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -283,6 +280,19 @@ public class DcpCredentialRequestApiEndToEndTest {
                     .log().ifValidationFails()
                     .statusCode(401);
 
+        }
+
+        @Test
+        void requestCredential_bodyTooLarge_shouldReturn413(IssuerService issuer) {
+            issuer.getIssuerApiEndpoint().baseRequest()
+                    .contentType(JSON)
+                    // let the server reject the request before the body is sent, otherwise the client sees a connection reset
+                    .header("Expect", "100-continue")
+                    .body("{\"key\":\"%s\"}".formatted("x".repeat(6 * 1024 * 1024)))
+                    .post(issuanceUrl())
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(413);
         }
 
         @Test
@@ -309,7 +319,7 @@ public class DcpCredentialRequestApiEndToEndTest {
 
             var token = generateSiToken();
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1))).thenReturn(Result.success(spoofedKey.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(spoofedKey.toPublicKey()));
 
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -323,6 +333,7 @@ public class DcpCredentialRequestApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("TOK-09: a 'kid' naming a verification method outside the sender's DID document is rejected with 401")
         void requestCredential_spoofedKeyId_shouldReturn401(IssuerService issuer, HolderService holderService) throws JOSEException {
 
             var spoofedKeyId = "did:web:spoofed#key1";
@@ -333,7 +344,7 @@ public class DcpCredentialRequestApiEndToEndTest {
 
             var token = generateSiToken(spoofedKey);
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(spoofedKeyId))).thenReturn(Result.success(spoofedKey.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(spoofedKeyId), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(spoofedKey.toPublicKey()));
 
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -347,13 +358,14 @@ public class DcpCredentialRequestApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("TOK-05: an 'aud' that is not the receiver's DID is rejected with 401")
         void requestCredential_wrongTokenAudience_shouldReturn401(IssuerService issuer, HolderService holderService) throws JOSEException {
 
             holderService.createHolder(createHolder(PARTICIPANT_DID, PARTICIPANT_DID, "Participant"));
 
             var token = generateSiToken("wrong-audience");
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
 
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -367,13 +379,14 @@ public class DcpCredentialRequestApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("IS-REQ-05: a credential id absent from credentialsSupported is rejected with 400")
         void requestCredential_definitionNotFound_shouldReturn400(IssuerService issuer, HolderService holderService) throws JOSEException {
 
             holderService.createHolder(createHolder(PARTICIPANT_DID, PARTICIPANT_DID, "Participant"));
 
             var token = generateSiToken();
 
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
 
             issuer.getIssuerApiEndpoint().baseRequest()
                     .contentType(JSON)
@@ -387,6 +400,7 @@ public class DcpCredentialRequestApiEndToEndTest {
         }
 
         @Test
+        @DisplayName("IS-REQ-08: a holder that does not meet the attestation requirements is rejected with 403")
         void requestCredential_attestationsNotFulfilled_shouldReturn403(IssuerService issuer,
                                                                         HolderService holderService,
                                                                         AttestationDefinitionService attestationDefinitionService,
@@ -396,7 +410,7 @@ public class DcpCredentialRequestApiEndToEndTest {
             var attestationDefinition = AttestationDefinition.Builder.newInstance()
                     .id("attestation-id")
                     .attestationType("Attestation")
-                    .participantContextId("participantContextId")
+                    .participantContextId(ISSUER_ID)
                     .configuration(Map.of())
                     .build();
             attestationDefinitionService.createAttestation(attestationDefinition);
@@ -414,8 +428,8 @@ public class DcpCredentialRequestApiEndToEndTest {
                     .jsonSchema("{}")
                     .attestation("attestation-id")
                     .rule(new CredentialRuleDefinition("expression", credentialRuleConfiguration))
-                    .participantContextId("participantContextId")
-                    .formatFrom(VC1_0_JWT)
+                    .participantContextId(ISSUER_ID)
+                    .profile("vc11-sl2021/jwt")
                     .build();
 
             credentialDefinitionService.createCredentialDefinition(credentialDefinition);
@@ -424,7 +438,7 @@ public class DcpCredentialRequestApiEndToEndTest {
             Map<String, Object> claims = Map.of("onboarding", Map.of("signedDocuments", false));
 
             var attestationSource = mock(AttestationSource.class);
-            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
             when(ATTESTATION_SOURCE_FACTORY.createSource(refEq(attestationDefinition))).thenReturn(attestationSource);
             when(attestationSource.execute(any())).thenReturn(Result.success(claims));
 
@@ -437,6 +451,40 @@ public class DcpCredentialRequestApiEndToEndTest {
                     .log().ifValidationFails()
                     .statusCode(403);
 
+        }
+
+        // TOK-12: sending two requests with the SAME jti in the SI token -> second request 401. The jti check is active
+        // by default.
+        @Test
+        @DisplayName("TOK-12: replaying an SI token with the same jti is rejected with 401 on the second request")
+        void requestCredential_jtiReplay_shouldReturn401(IssuerService issuer, HolderService holderService) throws JOSEException {
+            // registered holder, resolvable key
+            holderService.createHolder(createHolder(PARTICIPANT_DID, PARTICIPANT_DID, "Participant"));
+            when(DID_PUBLIC_KEY_RESOLVER.resolveKey(eq(DID_WEB_PARTICIPANT_KEY_1), eq(CAPABILITY_INVOCATION))).thenReturn(Result.success(PARTICIPANT_KEY.toPublicKey()));
+
+            // create ONE SI token and send it twice - the identical token carries the identical jti claim
+            var token = generateSiToken();
+
+            // the first request passes token validation and records the jti. It then fails with 400 because no
+            // credential definition exists - crucially NOT with 401, which proves the token itself was accepted.
+            issuer.getIssuerApiEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(AUTHORIZATION, token)
+                    .body(VALID_CREDENTIAL_REQUEST_MESSAGE)
+                    .post(issuanceUrl())
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
+
+            // + assert: the second request replaying the SAME token (same jti) must be rejected with 401
+            issuer.getIssuerApiEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(AUTHORIZATION, token)
+                    .body(VALID_CREDENTIAL_REQUEST_MESSAGE)
+                    .post(issuanceUrl())
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(401);
         }
 
         private DidDocument generateDidDocument(String endpoint) {
@@ -466,7 +514,7 @@ public class DcpCredentialRequestApiEndToEndTest {
 
         private Holder createHolder(String id, String did, String name) {
             return Holder.Builder.newInstance()
-                    .participantContextId(UUID.randomUUID().toString())
+                    .participantContextId(ISSUER_ID)
                     .holderId(id)
                     .did(did)
                     .holderName(name)
@@ -499,16 +547,12 @@ public class DcpCredentialRequestApiEndToEndTest {
 
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-
-        private static final String ISSUER = "issuer";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(ISSUER);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension ISSUER_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()

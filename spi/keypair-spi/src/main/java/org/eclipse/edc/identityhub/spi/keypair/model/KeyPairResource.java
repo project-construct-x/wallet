@@ -18,14 +18,14 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSetter;
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.IdentityHubParticipantContext;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyPairUsage;
 import org.eclipse.edc.participantcontext.spi.types.AbstractParticipantResource;
 import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.security.Vault;
+import tools.jackson.databind.annotation.JsonDeserialize;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 
 import java.time.Duration;
 import java.util.Objects;
@@ -47,12 +47,16 @@ public class KeyPairResource extends AbstractParticipantResource {
     private long rotationDuration;
     private String serializedPublicKey;
     private String privateKeyAlias;
+    private boolean privateKeyManaged;
     private int state;
     private Set<KeyPairUsage> usage = Set.of();
 
     private KeyPairResource() {
     }
 
+    /**
+     * Creates a query builder that is preset with a filter on the ID of a key pair resource.
+     */
     public static QuerySpec.Builder queryById(String id) {
         return QuerySpec.Builder.newInstance().filter(new Criterion("id", "=", id));
     }
@@ -84,6 +88,15 @@ public class KeyPairResource extends AbstractParticipantResource {
      */
     public String getPrivateKeyAlias() {
         return privateKeyAlias;
+    }
+
+    /**
+     * Whether the private key was stored in the vault by IdentityHub, i.e. the key pair was generated rather than imported.
+     * Only a managed private key is deleted from the vault when the key pair is taken out of use, the private key of an
+     * imported key pair is owned by whoever stored it.
+     */
+    public boolean isPrivateKeyManaged() {
+        return privateKeyManaged;
     }
 
     /**
@@ -128,6 +141,10 @@ public class KeyPairResource extends AbstractParticipantResource {
         return state;
     }
 
+    /**
+     * Sets the state to {@link KeyPairState#ROTATED}, stores the given duration as the rotation duration and clears the
+     * default flag. Changes only this object, not the key material or the DID document.
+     */
     @JsonIgnore
     public void rotate(long duration) {
         state = KeyPairState.ROTATED.code();
@@ -135,11 +152,17 @@ public class KeyPairResource extends AbstractParticipantResource {
         defaultPair = false;
     }
 
+    /**
+     * Sets the state to {@link KeyPairState#REVOKED} and clears the default flag.
+     */
     public void revoke() {
         state = KeyPairState.REVOKED.code();
         defaultPair = false;
     }
 
+    /**
+     * Sets the state to {@link KeyPairState#ACTIVATED}.
+     */
     public void activate() {
         state = KeyPairState.ACTIVATED.code();
     }
@@ -186,7 +209,7 @@ public class KeyPairResource extends AbstractParticipantResource {
                 throw new IllegalStateException("KeyPair must have at least one usage"); // backwards compatibility should be handled elsewhere
             }
             if (entity.timestamp <= 0) {
-                entity.timestamp = entity.clock.millis();
+                entity.timestamp = entity.createdAt;
             }
             if (entity.useDuration == 0) {
                 entity.useDuration = Duration.ofDays(6 * 30).toMillis();
@@ -227,6 +250,11 @@ public class KeyPairResource extends AbstractParticipantResource {
 
         public Builder privateKeyAlias(String privateKeyAlias) {
             entity.privateKeyAlias = privateKeyAlias;
+            return this;
+        }
+
+        public Builder privateKeyManaged(boolean privateKeyManaged) {
+            entity.privateKeyManaged = privateKeyManaged;
             return this;
         }
 

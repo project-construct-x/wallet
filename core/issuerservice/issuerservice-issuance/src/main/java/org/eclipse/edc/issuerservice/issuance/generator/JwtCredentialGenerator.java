@@ -16,7 +16,6 @@ package org.eclipse.edc.issuerservice.issuance.generator;
 
 import org.eclipse.edc.iam.verifiablecredentials.spi.VcConstants;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat;
-import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialStatus;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialSubject;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.DataModelVersion;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.Issuer;
@@ -42,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.issuerservice.issuance.generator.Constants.CREDENTIAL_STATUS;
 import static org.eclipse.edc.issuerservice.issuance.generator.Constants.CREDENTIAL_SUBJECT;
 import static org.eclipse.edc.issuerservice.issuance.generator.Constants.TYPE;
@@ -54,11 +54,18 @@ import static org.eclipse.edc.jwt.spi.JwtRegisteredClaimNames.JWT_ID;
 import static org.eclipse.edc.jwt.spi.JwtRegisteredClaimNames.NOT_BEFORE;
 import static org.eclipse.edc.jwt.spi.JwtRegisteredClaimNames.SUBJECT;
 
+/**
+ * {@link CredentialGenerator} for {@link CredentialFormat#VC1_0_JWT}. Creates VCDM 1.1 credentials and signs them as
+ * JWTs that carry the credential in the {@code vc} claim. The claims of the credential subject are taken from the
+ * {@code credentialSubject} entry of the given claims, which must be present. Only credentials with a single subject
+ * can be signed.
+ */
 public class JwtCredentialGenerator implements CredentialGenerator {
 
 
     private final TokenGenerationService tokenGenerationService;
     private final Clock clock;
+    private final CredentialStatusClaims credentialStatusClaims = new CredentialStatusClaims();
 
     public JwtCredentialGenerator(TokenGenerationService tokenGenerationService, Clock clock) {
         this.tokenGenerationService = tokenGenerationService;
@@ -73,13 +80,8 @@ public class JwtCredentialGenerator implements CredentialGenerator {
             return subjectResult.mapFailure();
         }
 
-        var statusResult = createCredentialStatus(claims);
-
-        var credentialBuilder = generateVerifiableCredential(definition.getAdditionalContext(), definition.getCredentialType(), definition.getValidity(), issuerId, holderDid, subjectResult.getContent());
-
-        statusResult.onSuccess(credentialBuilder::credentialStatus);
-
-        var credential = credentialBuilder.build();
+        var credential = generateVerifiableCredential(definition.getAdditionalContext(), definition.getCredentialType(), definition.getValidity(), issuerId, holderDid, subjectResult.getContent())
+                .build();
         return signCredentialInternal(participantContextId, credential, privateKeyAlias, publicKeyId, issuerId, holderDid, VERIFIABLE_CREDENTIAL, definition.getCredentialType())
                 .map(token -> new VerifiableCredentialContainer(token, CredentialFormat.VC1_0_JWT, credential));
     }
@@ -94,14 +96,13 @@ public class JwtCredentialGenerator implements CredentialGenerator {
     }
 
     private Result<String> signCredentialInternal(String participantContextId, VerifiableCredential credential, String privateKeyAlias, String publicKeyId, String issuerId, String holderDid, String... types) {
-        var composedKeyId = publicKeyId.startsWith(issuerId) ? publicKeyId : issuerId + "#" + publicKeyId;
-
         TokenDecorator tokenDecorator = tokenBuilder -> {
             var builder = tokenBuilder
                     .claims(ISSUER, credential.getIssuer().id())
                     .claims(ISSUED_AT, Date.from(clock.instant()))
                     .claims(NOT_BEFORE, Date.from(credential.getIssuanceDate()))
-                    .claims(JWT_ID, UUID.randomUUID().toString())
+                    // VC-JWT maps jti to the credential's id
+                    .claims(JWT_ID, ofNullable(credential.getId()).orElseGet(() -> "urn:uuid:" + UUID.randomUUID()))
                     .claims(SUBJECT, holderDid)
                     .claims(VERIFIABLE_CREDENTIAL_CLAIM, createVcClaim(credential, types));
 
@@ -112,7 +113,7 @@ public class JwtCredentialGenerator implements CredentialGenerator {
             return builder;
         };
 
-        return tokenGenerationService.generate(participantContextId, privateKeyAlias, tokenDecorator, new KeyIdDecorator(composedKeyId))
+        return tokenGenerationService.generate(participantContextId, privateKeyAlias, tokenDecorator, new KeyIdDecorator(publicKeyId))
                 .map(TokenRepresentation::getToken);
     }
 
@@ -122,7 +123,7 @@ public class JwtCredentialGenerator implements CredentialGenerator {
         ctx.add(VcConstants.W3C_CREDENTIALS_URL);
         ctx.addAll(additionalContext);
         return VerifiableCredential.Builder.newInstance()
-                .id(UUID.randomUUID().toString())
+                .id("urn:uuid:" + UUID.randomUUID())
                 .contexts(new ArrayList<>(ctx))
                 .issuer(new Issuer(issuer))
                 .dataModelVersion(DataModelVersion.V_1_1)
@@ -141,18 +142,6 @@ public class JwtCredentialGenerator implements CredentialGenerator {
             return Result.failure("Missing credentialSubject in claims");
         }
         return Result.success((Map<String, Object>) claims.get(CREDENTIAL_SUBJECT));
-    }
-
-    @SuppressWarnings("unchecked")
-    private Result<CredentialStatus> createCredentialStatus(Map<String, Object> claims) {
-        if (!claims.containsKey(CREDENTIAL_STATUS)) {
-            return Result.failure("no credentialStatus in claims");
-        }
-        var statusClaims = (Map<String, Object>) claims.get(CREDENTIAL_STATUS);
-
-        return Result.success(new CredentialStatus((String) statusClaims.get("id"),
-                (String) statusClaims.get("type"),
-                statusClaims));
     }
 
     private Map<String, Object> createVcClaim(VerifiableCredential verifiableCredential, String... type) {
@@ -177,27 +166,13 @@ public class JwtCredentialGenerator implements CredentialGenerator {
             claims.put("name", verifiableCredential.getName());
         }
 
-        var status = credentialStatusClaims(verifiableCredential);
-        if (!status.isEmpty()) {
-            claims.put(CREDENTIAL_STATUS, credentialStatusClaims(verifiableCredential));
-        }
+        credentialStatusClaims.of(verifiableCredential).ifPresent(status -> claims.put(CREDENTIAL_STATUS, status));
         return claims;
-    }
-
-    private Map<String, Object> credentialStatusClaims(VerifiableCredential verifiableCredential) {
-        if (verifiableCredential.getCredentialStatus().isEmpty()) {
-            return Map.of();
-        }
-        var status = verifiableCredential.getCredentialStatus().get(0);
-        var statusMap = new HashMap<String, Object>(Map.of("id", status.id(),
-                "type", status.type()));
-        statusMap.putAll(status.additionalProperties());
-        return statusMap;
     }
 
     private Map<String, Object> credentialSubjectClaims(VerifiableCredential verifiableCredential) {
         if (verifiableCredential.getCredentialSubject().size() == 1) {
-            return verifiableCredential.getCredentialSubject().get(0).getClaims();
+            return CredentialSubjectClaims.of(verifiableCredential.getCredentialSubject().get(0));
         } else {
             throw new UnsupportedOperationException("Only one credential subject is supported");
         }

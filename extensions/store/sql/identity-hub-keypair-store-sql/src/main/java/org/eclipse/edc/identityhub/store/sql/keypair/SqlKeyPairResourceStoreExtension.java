@@ -29,8 +29,15 @@ import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import static org.eclipse.edc.identityhub.store.sql.keypair.SqlKeyPairResourceStoreExtension.NAME;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.FEATURE_KEY;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.POSTGRES;
 
-@Extension(NAME)
+/**
+ * Provides the SQL-backed {@link KeyPairResourceStore} and registers its schema with the {@link SqlSchemaBootstrapper}.
+ * Falls back to the {@link PostgresDialectStatements} if no {@link KeyPairResourceStoreStatements} are provided. Bound to
+ * {@code edc.feature.persistence=postgres}.
+ */
+@Extension(value = NAME, featureKey = FEATURE_KEY, featureValue = POSTGRES)
 public class SqlKeyPairResourceStoreExtension implements ServiceExtension {
     public static final String NAME = "KeyPair Resource SQL Store Extension";
 
@@ -67,7 +74,7 @@ public class SqlKeyPairResourceStoreExtension implements ServiceExtension {
 
     @Provider
     public KeyPairResourceStore createSqlStore(ServiceExtensionContext context) {
-        return new SqlKeyPairResourceStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager.getMapper(),
+        return new SqlKeyPairResourceStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager::getMapper,
                 queryExecutor, getStatementImpl());
     }
 

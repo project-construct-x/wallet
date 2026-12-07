@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
@@ -27,18 +28,17 @@ import java.util.UUID;
 
 import static java.util.stream.IntStream.range;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC1_0_JWT;
 import static org.eclipse.edc.junit.assertions.AbstractResultAssert.assertThat;
 
 public abstract class CredentialDefinitionStoreTestBase {
-
+    protected static final String PARTICIPANT_CONTEXT_ID = "test-participant";
 
     @Test
     void create() {
         var credentialDefinition = createCredentialDefinition();
         var result = getStore().create(credentialDefinition);
         assertThat(result).isSucceeded();
-        var query = getStore().query(QuerySpec.max());
+        var query = getStore().query(QuerySpec.none());
         assertThat(query).isSucceeded();
         assertThat(query.getContent()).usingRecursiveFieldByFieldElementComparator().containsExactly(credentialDefinition);
     }
@@ -50,7 +50,7 @@ public abstract class CredentialDefinitionStoreTestBase {
                 .build();
         var result = getStore().create(credentialDefinition);
         assertThat(result).isSucceeded();
-        var query = getStore().query(QuerySpec.max());
+        var query = getStore().query(QuerySpec.none());
         assertThat(query).isSucceeded();
         assertThat(query.getContent()).usingRecursiveFieldByFieldElementComparator().containsExactly(credentialDefinition);
     }
@@ -66,16 +66,27 @@ public abstract class CredentialDefinitionStoreTestBase {
     }
 
     @Test
-    void create_whenTypeExists_shouldReturnFailure() {
-        var credentialDefinition = createCredentialDefinition();
+    void create_whenIdExistsInOtherParticipantContext_shouldSucceed() {
+        var definition = createCredentialDefinition();
+        getStore().create(definition);
+        var other = createCredentialDefinitionBuilder(definition.getId(), "OtherType").participantContextId("other-participant").build();
 
-        var result = getStore().create(credentialDefinition);
+        assertThat(getStore().create(other)).isSucceeded();
+        assertThat(getStore().findById(PARTICIPANT_CONTEXT_ID, definition.getId())).isSucceeded()
+                .extracting(CredentialDefinition::getCredentialType).isEqualTo(definition.getCredentialType());
+        assertThat(getStore().findById("other-participant", definition.getId())).isSucceeded()
+                .extracting(CredentialDefinition::getCredentialType).isEqualTo("OtherType");
+    }
 
-        var newCredentialDefinition = createCredentialDefinition(UUID.randomUUID().toString(), credentialDefinition.getCredentialType());
-        assertThat(result).isSucceeded();
-        var result2 = getStore().create(newCredentialDefinition);
+    @Test
+    void update_whenParticipantContextChanges_shouldReturnNotFound() {
+        var definition = createCredentialDefinition();
+        getStore().create(definition);
+        var moved = createCredentialDefinitionBuilder(definition.getId(), "OtherType").participantContextId("other-participant").build();
 
-        assertThat(result2).isFailed().detail().contains("already exists");
+        assertThat(getStore().update(moved)).isFailed().detail().contains("does not exist.");
+        assertThat(getStore().findById(PARTICIPANT_CONTEXT_ID, definition.getId())).isSucceeded()
+                .extracting(CredentialDefinition::getCredentialType).isEqualTo(definition.getCredentialType());
     }
 
     @Test
@@ -98,21 +109,6 @@ public abstract class CredentialDefinitionStoreTestBase {
     }
 
     @Test
-    void update_whenTypeExists_fails() {
-        var credentialDefinition = createCredentialDefinition();
-        var credentialDefinition1 = createCredentialDefinition(UUID.randomUUID().toString(), "Membership1");
-        var result = getStore().create(credentialDefinition);
-        var result1 = getStore().create(credentialDefinition1);
-        assertThat(result).isSucceeded();
-        assertThat(result1).isSucceeded();
-
-        credentialDefinition = createCredentialDefinition(credentialDefinition.getId(), "Membership1");
-
-        var updateRes = getStore().update(credentialDefinition);
-        assertThat(updateRes).isFailed();
-    }
-
-    @Test
     void update_whenChangingType() {
         var credentialDefinition = createCredentialDefinition();
         var result = getStore().create(credentialDefinition);
@@ -129,13 +125,32 @@ public abstract class CredentialDefinitionStoreTestBase {
         var context = createCredentialDefinition();
         getStore().create(context);
 
-        var deleteRes = getStore().deleteById(context.getId());
+        var deleteRes = getStore().deleteById(context.getParticipantContextId(), context.getId());
         assertThat(deleteRes).isSucceeded();
     }
 
     @Test
     void delete_whenNotExists() {
-        assertThat(getStore().deleteById("not-exist")).isFailed()
+        assertThat(getStore().deleteById(PARTICIPANT_CONTEXT_ID, "not-exist")).isFailed()
+                .detail().contains("does not exist.");
+    }
+
+    @Test
+    void delete_whenOwnedByOtherParticipantContext_shouldFail() {
+        var definition = createCredentialDefinition();
+        getStore().create(definition);
+
+        assertThat(getStore().deleteById("other-participant", definition.getId())).isFailed()
+                .detail().contains("does not exist.");
+        assertThat(getStore().findById(PARTICIPANT_CONTEXT_ID, definition.getId())).isSucceeded();
+    }
+
+    @Test
+    void findById_whenOwnedByOtherParticipantContext_shouldReturnNotFound() {
+        var definition = createCredentialDefinition();
+        getStore().create(definition);
+
+        assertThat(getStore().findById("other-participant", definition.getId())).isFailed()
                 .detail().contains("does not exist.");
     }
 
@@ -144,9 +159,9 @@ public abstract class CredentialDefinitionStoreTestBase {
     protected CredentialDefinition.Builder createCredentialDefinitionBuilder(String id, String type) {
         return CredentialDefinition.Builder.newInstance()
                 .id(id)
-                .participantContextId(UUID.randomUUID().toString())
+                .participantContextId(PARTICIPANT_CONTEXT_ID)
                 .credentialType(type)
-                .formatFrom(VC1_0_JWT)
+                .profile("vc11-sl2021/jwt")
                 .jsonSchemaUrl("http://example.com/schema");
     }
 
@@ -230,6 +245,7 @@ public abstract class CredentialDefinitionStoreTestBase {
                     .attestations(Set.of("att1", "att2"))
                     .build();
             var def2 = createCredentialDefinitionBuilder("id2", "Iso9001Cert")
+                    .participantContextId("other-participant")
                     .attestations(Set.of("att2", "att3"))
                     .build();
 
@@ -276,26 +292,26 @@ public abstract class CredentialDefinitionStoreTestBase {
         }
 
         @Test
-        void byFormats() {
+        void byProfile() {
             var def1 = createCredentialDefinitionBuilder("id1", "Membership")
                     .build();
             var def2 = createCredentialDefinitionBuilder("id2", "Iso9001Cert")
+                    .profile("vc20-bssl/jwt")
                     .build();
 
             var r = getStore().create(def1).compose(v -> getStore().create(def2));
             assertThat(r).isSucceeded();
 
             var query = QuerySpec.Builder.newInstance()
-                    .filter(new Criterion("format", "=", VC1_0_JWT.name()))
+                    .filter(new Criterion("profile", "=", "vc20-bssl/jwt"))
                     .build();
 
             var result = getStore().query(query);
             assertThat(result).isSucceeded();
 
             assertThat(result.getContent())
-                    .hasSize(2)
                     .usingRecursiveFieldByFieldElementComparator()
-                    .containsExactlyInAnyOrder(def1, def2);
+                    .containsExactly(def2);
         }
 
         @Test
@@ -304,6 +320,7 @@ public abstract class CredentialDefinitionStoreTestBase {
                     .attestations(Set.of("att1", "att2"))
                     .build();
             var def2 = createCredentialDefinitionBuilder("id2", "Iso9001Cert")
+                    .participantContextId("other-participant")
                     .attestations(Set.of("att2", "att3"))
                     .build();
 
@@ -349,6 +366,31 @@ public abstract class CredentialDefinitionStoreTestBase {
                     .hasSize(2)
                     .usingRecursiveFieldByFieldElementComparator()
                     .containsExactlyInAnyOrder(def1, def2);
+        }
+
+        @Test
+        void byPrivateProperties() {
+            var def1 = createCredentialDefinitionBuilder("id1", "Membership")
+                    .privateProperty("key1", "value1")
+                    .build();
+            var def2 = createCredentialDefinitionBuilder("id2", "Iso9001Cert")
+                    .privateProperty("key1", "value2")
+                    .build();
+
+            var r = getStore().create(def1).compose(v -> getStore().create(def2));
+            assertThat(r).isSucceeded();
+
+            var query = QuerySpec.Builder.newInstance()
+                    .filter(new Criterion("privateProperties.key1", "=", "value1"))
+                    .build();
+
+            var result = getStore().query(query);
+            assertThat(result).isSucceeded();
+
+            assertThat(result.getContent())
+                    .hasSize(1)
+                    .usingRecursiveFieldByFieldElementComparator()
+                    .containsExactlyInAnyOrder(def1);
         }
     }
 

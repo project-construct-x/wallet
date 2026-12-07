@@ -20,18 +20,27 @@ import org.eclipse.edc.sql.translation.PostgresqlOperatorTranslator;
 import org.eclipse.edc.sql.translation.SqlQueryStatement;
 
 import static java.lang.String.format;
+import static org.eclipse.edc.sql.statement.SqlExecuteStatement.equalTo;
 
+/**
+ * Builds the SQL templates of the {@link AttestationDefinitionStoreStatements} from its table and column names. The
+ * insert uses {@code ON CONFLICT DO NOTHING}. Queries are translated with the {@link AttestationDefinitionMapping}.
+ */
 public class BaseSqlDialectStatements implements AttestationDefinitionStoreStatements {
     @Override
     public String getInsertTemplate() {
-        return executeStatement()
+        var insert = executeStatement()
                 .column(getIdColumn())
                 .column(getParticipantContextIdColumn())
                 .column(getAttestationTypeColumn())
                 .jsonColumn(getConfigurationColumn())
+                .jsonColumn(getPrivatePropertiesColumn())
                 .column(getCreateTimestampColumn())
                 .column(getLastModifiedTimestampColumn())
                 .insertInto(getAttestationDefinitionTable());
+        // a row that conflicts with an existing one is not inserted. Unlike a failed statement, this does not abort the
+        // surrounding transaction
+        return insert.replaceFirst(";\\s*$", "") + " ON CONFLICT DO NOTHING;";
     }
 
     @Override
@@ -39,18 +48,19 @@ public class BaseSqlDialectStatements implements AttestationDefinitionStoreState
         return executeStatement()
                 .column(getAttestationTypeColumn())
                 .jsonColumn(getConfigurationColumn())
+                .jsonColumn(getPrivatePropertiesColumn())
                 .column(getLastModifiedTimestampColumn())
-                .update(getAttestationDefinitionTable(), getIdColumn());
+                .update(getAttestationDefinitionTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override
     public String getDeleteByIdTemplate() {
-        return executeStatement().delete(getAttestationDefinitionTable(), getIdColumn());
+        return executeStatement().delete(getAttestationDefinitionTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override
     public String getFindByIdTemplate() {
-        return format("SELECT * FROM %s WHERE %s = ?", getAttestationDefinitionTable(), getIdColumn());
+        return format("SELECT * FROM %s WHERE %s = ? AND %s = ?", getAttestationDefinitionTable(), getParticipantContextIdColumn(), getIdColumn());
 
     }
 

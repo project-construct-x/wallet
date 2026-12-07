@@ -27,6 +27,7 @@ import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import java.security.SecureRandom;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -35,11 +36,18 @@ import java.util.concurrent.TimeUnit;
 import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.identityhub.common.credentialwatchdog.CredentialWatchdogExtension.NAME;
 
+/**
+ * Schedules the {@link CredentialWatchdog} on a single thread, with {@code edc.iam.credential.status.check.period}
+ * seconds between two runs and an initial delay that is random unless configured. A period of 0 disables the watchdog.
+ */
 @Extension(value = NAME)
 public class CredentialWatchdogExtension implements ServiceExtension {
     public static final String NAME = "VerifiableCredential Watchdog Extension";
 
     public static final int DEFAULT_WATCHDOG_PERIOD = 60;
+    /**
+     * Exclusive upper bound, in seconds, of the random initial delay that is used if none is configured.
+     */
     public static final int DEFAULT_WATCHDOG_INITIAL_DELAY = 5;
     public static final int DEFAULT_GRACE_PERIOD_SECONDS = 7 * 24 * 3600; // 1 week
     public static final String CREDENTIAL_WATCHDOG = "CredentialWatchdog";
@@ -67,6 +75,8 @@ public class CredentialWatchdogExtension implements ServiceExtension {
     private TransactionContext transactionContext;
     @Inject
     private CredentialRequestManager credentialRequestManager;
+    @Inject
+    private Clock clock;
     private ScheduledExecutorService scheduledExecutorService;
     private Monitor monitor;
 
@@ -92,8 +102,8 @@ public class CredentialWatchdogExtension implements ServiceExtension {
     public void start() {
         if (scheduledExecutorService != null && !scheduledExecutorService.isShutdown()) {
             monitor.debug(() -> "Starting credential watchdog in %d seconds, every %d seconds".formatted(initialDelay, watchdogPeriod));
-            var watchdog = new CredentialWatchdog(credentialStore, credentialStatusCheckService, monitor, transactionContext, Duration.ofSeconds(gracePeriodSeconds), credentialRequestManager);
-            scheduledExecutorService.scheduleAtFixedRate(watchdog, initialDelay, watchdogPeriod, TimeUnit.SECONDS);
+            var watchdog = new CredentialWatchdog(credentialStore, credentialStatusCheckService, monitor, transactionContext, Duration.ofSeconds(gracePeriodSeconds), credentialRequestManager, clock);
+            scheduledExecutorService.scheduleWithFixedDelay(watchdog, initialDelay, watchdogPeriod, TimeUnit.SECONDS);
         }
     }
 

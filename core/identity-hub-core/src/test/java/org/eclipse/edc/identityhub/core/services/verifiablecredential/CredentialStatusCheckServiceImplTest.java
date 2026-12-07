@@ -16,6 +16,7 @@ package org.eclipse.edc.identityhub.core.services.verifiablecredential;
 
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialSubject;
+import org.eclipse.edc.iam.verifiablecredentials.spi.model.DataModelVersion;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.Issuer;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.RevocationServiceRegistry;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredential;
@@ -25,6 +26,9 @@ import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCre
 import org.eclipse.edc.spi.result.Result;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -35,8 +39,8 @@ import java.util.UUID;
 import static org.eclipse.edc.junit.assertions.AbstractResultAssert.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
@@ -75,6 +79,34 @@ class CredentialStatusCheckServiceImplTest {
                 .build());
         assertThat(result).isSucceeded()
                 .isEqualTo(VcStatus.ISSUED);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = VcStatus.class, names = { "ISSUED", "NOT_YET_VALID" })
+    void checkStatus_noIssuanceDate_isIssued(VcStatus currentStatus) {
+        var credential = createVerifiableCredential()
+                .dataModelVersion(DataModelVersion.V_2_0)
+                .issuanceDate(null)
+                .build();
+
+        var result = service.checkStatus(createCredentialBuilder(credential)
+                .state(currentStatus)
+                .build());
+        assertThat(result).isSucceeded()
+                .isEqualTo(VcStatus.ISSUED);
+    }
+
+    @Test
+    void checkStatus_noIssuanceDate_whenExpired() {
+        var credential = createVerifiableCredential()
+                .dataModelVersion(DataModelVersion.V_2_0)
+                .issuanceDate(null)
+                .expirationDate(Instant.now(clock).minus(10, ChronoUnit.MINUTES))
+                .build();
+
+        assertThat(service.checkStatus(createCredentialBuilder(credential).build()))
+                .isSucceeded()
+                .isEqualTo(VcStatus.EXPIRED);
     }
 
     @Test
@@ -116,6 +148,27 @@ class CredentialStatusCheckServiceImplTest {
     @Test
     void checkStatus_whenSuspended() {
         when(revocationServiceRegistry.getRevocationStatus(any())).thenReturn(Result.success("suspension"));
+        var credential = createCredentialBuilder(createVerifiableCredential().build()).build();
+
+        assertThat(service.checkStatus(credential))
+                .isSucceeded()
+                .isEqualTo(VcStatus.SUSPENDED);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"revocation, revocation", "suspension, revocation", "revocation, suspension, suspension", "Revocation"})
+    void checkStatus_whenSeveralStatusEntries_revocationTakesPrecedence(String status) {
+        when(revocationServiceRegistry.getRevocationStatus(any())).thenReturn(Result.success(status));
+        var credential = createCredentialBuilder(createVerifiableCredential().build()).build();
+
+        assertThat(service.checkStatus(credential))
+                .isSucceeded()
+                .isEqualTo(VcStatus.REVOKED);
+    }
+
+    @Test
+    void checkStatus_whenSeveralSuspensionEntries() {
+        when(revocationServiceRegistry.getRevocationStatus(any())).thenReturn(Result.success("suspension, suspension"));
         var credential = createCredentialBuilder(createVerifiableCredential().build()).build();
 
         assertThat(service.checkStatus(credential))
@@ -228,6 +281,22 @@ class CredentialStatusCheckServiceImplTest {
     }
 
     @Test
+    void checkStatus_superseded_staysExpired() {
+        var credential = createVerifiableCredential()
+                .expirationDate(Instant.now(clock).plus(10, ChronoUnit.MINUTES))
+                .build();
+        var resource = createCredentialBuilder(credential)
+                .state(VcStatus.EXPIRED)
+                .metadata(VerifiableCredentialResource.METADATA_SUPERSEDED_BY, "new-credential-id")
+                .build();
+
+        assertThat(service.checkStatus(resource))
+                .isSucceeded()
+                .isEqualTo(VcStatus.EXPIRED);
+        verifyNoInteractions(revocationServiceRegistry);
+    }
+
+    @Test
     void checkStatus_expired_becomesRevoked() {
         when(revocationServiceRegistry.getRevocationStatus(any())).thenReturn(Result.success("revocation"));
         var credential = createVerifiableCredential()
@@ -251,7 +320,7 @@ class CredentialStatusCheckServiceImplTest {
         assertThat(service.checkStatus(createCredentialBuilder(credential).state(VcStatus.ISSUED).build()))
                 .isSucceeded()
                 .isEqualTo(VcStatus.SUSPENDED);
-        verify(revocationServiceRegistry, times(2)).getRevocationStatus(credential);
+        verify(revocationServiceRegistry).getRevocationStatus(credential);
         verifyNoMoreInteractions(revocationServiceRegistry);
     }
 

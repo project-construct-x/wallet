@@ -28,6 +28,7 @@ import org.eclipse.edc.spi.event.Event;
 import org.eclipse.edc.spi.event.EventEnvelope;
 import org.eclipse.edc.spi.monitor.Monitor;
 import org.eclipse.edc.spi.result.Result;
+import org.eclipse.edc.spi.result.ServiceFailure;
 import org.eclipse.edc.spi.result.ServiceResult;
 import org.eclipse.edc.spi.security.Vault;
 import org.eclipse.edc.spi.telemetry.Telemetry;
@@ -37,6 +38,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.edc.junit.assertions.AbstractResultAssert.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -44,6 +46,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -98,10 +101,46 @@ class StsAccountProvisionerImplTest {
 
         var res = accountProvisioner.create(createManifest().build());
         assertThat(res).isFailed()
+                .satisfies(f -> assertThat(f.getReason()).isEqualTo(ServiceFailure.Reason.CONFLICT))
                 .detail().isEqualTo("foo");
 
         verify(accountServiceMock).createAccount(any(), anyString());
         verifyNoInteractions(keyPairService, didDocumentService, vault);
+    }
+
+    @Test
+    void create_whenVaultFails_shouldFail() {
+        when(accountServiceMock.createAccount(any(), anyString())).thenReturn(ServiceResult.success());
+        when(vault.storeSecret(anyString(), anyString(), anyString())).thenReturn(Result.failure("vault down"));
+
+        var res = accountProvisioner.create(createManifest().build());
+
+        assertThat(res).isFailed()
+                .satisfies(f -> assertThat(f.getReason()).isEqualTo(ServiceFailure.Reason.UNEXPECTED))
+                .detail().contains("vault down");
+        verify(accountServiceMock).createAccount(any(), anyString());
+    }
+
+    @Test
+    void regenerateClientSecret() {
+        var account = createStsClient().participantContextId(PARTICIPANT_CONTEXT_ID).build();
+        when(accountServiceMock.findById(PARTICIPANT_CONTEXT_ID)).thenReturn(ServiceResult.success(account));
+        when(accountServiceMock.updateSecret(eq(PARTICIPANT_CONTEXT_ID), eq(account.getId()), eq(account.getSecretAlias()), anyString()))
+                .thenAnswer(a -> ServiceResult.success(a.getArgument(3)));
+
+        var result = accountProvisioner.regenerateClientSecret(PARTICIPANT_CONTEXT_ID);
+
+        assertThat(result).isSucceeded().isNotNull();
+        verify(accountServiceMock).updateSecret(PARTICIPANT_CONTEXT_ID, account.getId(), account.getSecretAlias(), result.getContent());
+    }
+
+    @Test
+    void regenerateClientSecret_whenNoAccount_shouldFail() {
+        when(accountServiceMock.findById(PARTICIPANT_CONTEXT_ID)).thenReturn(ServiceResult.notFound("foo"));
+
+        assertThat(accountProvisioner.regenerateClientSecret(PARTICIPANT_CONTEXT_ID)).isFailed()
+                .satisfies(f -> assertThat(f.getReason()).isEqualTo(ServiceFailure.Reason.NOT_FOUND));
+        verify(accountServiceMock, never()).updateSecret(anyString(), anyString(), anyString(), anyString());
     }
 
     @Test

@@ -26,23 +26,20 @@ import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipant
 import org.eclipse.edc.identityhub.spi.participantcontext.model.CreateParticipantContextResponse;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyDescriptor;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.ParticipantManifest;
-import org.eclipse.edc.identityhub.spi.transformation.ScopeToCriterionTransformer;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
 import org.eclipse.edc.identityhub.tests.fixtures.credentialservice.IdentityHub;
 import org.eclipse.edc.junit.extensions.ComponentRuntimeExtension;
 import org.eclipse.edc.junit.extensions.RuntimeExtension;
 import org.eclipse.edc.spi.security.Vault;
 import org.eclipse.edc.test.e2e.tck.TckTest;
-import org.eclipse.edc.test.e2e.tck.TckTransformer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import java.net.URI;
-import java.util.Map;
+import java.util.HashMap;
 import java.util.Set;
-import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.fail;
@@ -66,7 +63,6 @@ public class DcpPresentationFlowTest {
     private static final String TEST_PARTICIPANT_CONTEXT_ID = "holder";
     private static final RevocationServiceRegistry REVOCATION_LIST_REGISTRY = mock();
     private static final int CALLBACK_PORT = getFreePort();
-    private static final ScopeToCriterionTransformer TCK_TRANSFORMER = new TckTransformer();
     @RegisterExtension
     static final RuntimeExtension IDENTITY_HUB_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
             .name("identity-hub")
@@ -75,9 +71,11 @@ public class DcpPresentationFlowTest {
             .configurationProvider(DefaultRuntimes.IdentityHub::config)
             .paramProvider(IdentityHub.class, IdentityHub::forContext)
             .build()
-            .registerServiceMock(ScopeToCriterionTransformer.class, TCK_TRANSFORMER)
             .registerServiceMock(RevocationServiceRegistry.class, REVOCATION_LIST_REGISTRY);
-    private static final String ISSUER_DID = "did:web:issuer";
+    // the TCK seeds the credentials through the Storage API, which only accepts them from the Issuer the seeded request was
+    // addressed to. The TCK derives its Issuer DID from the callback address and must stay resolvable there, so both sides
+    // are pinned to the same value here.
+    private static final String ISSUER_DID = "did:web:localhost%%3A%s:issuer".formatted(CALLBACK_PORT);
     public String holderDid;
     private ECKey holderKey;
 
@@ -93,7 +91,7 @@ public class DcpPresentationFlowTest {
                 .participantContextId(TEST_PARTICIPANT_CONTEXT_ID)
                 .requestId(ISSUANCE_CORRELATION_ID)
                 .state(HolderRequestState.REQUESTED.code())
-                .issuerPid(UUID.randomUUID().toString())
+                // no issuerPid yet: it is whatever the Issuer reports when it delivers the credentials
                 .requestedCredential("membershipCredential-id", "MembershipCredential", "VC1_0_JWT")
                 .requestedCredential("sensitiveDataCredential-id", "SensitiveDataCredential", "VC1_0_JWT")
                 .build());
@@ -113,20 +111,22 @@ public class DcpPresentationFlowTest {
         var baseCallbackUrl = "http://localhost:%s".formatted(CALLBACK_PORT);
         var baseCredentialServiceUrl = "http://localhost:%s%s/v1/participants/%s".formatted(credentialsPort, credentialsPath, TEST_PARTICIPANT_CONTEXT_ID);
         var baseCallbackUri = URI.create(baseCallbackUrl);
-
         var response = createParticipant(identityHub, baseCredentialServiceUrl);
+
+        var properties = new HashMap<String, String>();
+        properties.put("dataspacetck.callback.address", baseCallbackUrl);
+        properties.put("dataspacetck.host", baseCallbackUri.getHost());
+        properties.put("dataspacetck.port", String.valueOf(baseCallbackUri.getPort()));
+        properties.put("dataspacetck.launcher", "org.eclipse.dataspacetck.dcp.system.DcpSystemLauncher");
+        properties.put("dataspacetck.did.holder", holderDid);
+        properties.put("dataspacetck.did.issuer", ISSUER_DID);
+        properties.put("dataspacetck.sts.url", "http://localhost:%s%s".formatted(stsPort, stsPath));
+        properties.put("dataspacetck.sts.client.id", response.clientId());
+        properties.put("dataspacetck.sts.client.secret", response.clientSecret());
+        properties.put("dataspacetck.credentials.correlation.id", ISSUANCE_CORRELATION_ID);
+        
         var result = TckRuntime.Builder.newInstance()
-                .properties(Map.of(
-                        "dataspacetck.callback.address", baseCallbackUrl,
-                        "dataspacetck.host", baseCallbackUri.getHost(),
-                        "dataspacetck.port", String.valueOf(baseCallbackUri.getPort()),
-                        "dataspacetck.launcher", "org.eclipse.dataspacetck.dcp.system.DcpSystemLauncher",
-                        "dataspacetck.did.holder", holderDid,
-                        "dataspacetck.sts.url", "http://localhost:%s%s".formatted(stsPort, stsPath),
-                        "dataspacetck.sts.client.id", response.clientId(),
-                        "dataspacetck.sts.client.secret", response.clientSecret(),
-                        "dataspacetck.credentials.correlation.id", ISSUANCE_CORRELATION_ID
-                ))
+                .properties(properties)
                 .addPackage("org.eclipse.dataspacetck.dcp.verification.presentation.cs")
                 .monitor(monitor)
                 .build()
@@ -153,7 +153,7 @@ public class DcpPresentationFlowTest {
                 .participantContextId(TEST_PARTICIPANT_CONTEXT_ID)
                 .did(holderDid)
                 .active(true)
-                .serviceEndpoint(new Service(UUID.randomUUID().toString(), "CredentialService", credentialServiceUrl))
+                .serviceEndpoint(new Service(holderDid + "#credential-service", "CredentialService", credentialServiceUrl))
                 .key(KeyDescriptor.Builder.newInstance()
                         .usage(Set.of(PRESENTATION_SIGNING, TOKEN_SIGNING))
                         .publicKeyJwk(holderKey.toPublicJWK().toJSONObject())

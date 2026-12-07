@@ -9,13 +9,12 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
 package org.eclipse.edc.identityhub.tests.dcp.flow;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
@@ -27,16 +26,22 @@ import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
 import jakarta.json.JsonString;
 import jakarta.json.JsonValue;
+import org.eclipse.edc.http.spi.EdcHttpClient;
 import org.eclipse.edc.iam.did.spi.document.DidDocument;
 import org.eclipse.edc.iam.did.spi.document.VerificationMethod;
+import org.eclipse.edc.iam.did.spi.resolution.DidPublicKeyResolver;
 import org.eclipse.edc.iam.did.spi.resolution.DidResolver;
 import org.eclipse.edc.iam.did.spi.resolution.DidResolverRegistry;
+import org.eclipse.edc.iam.verifiablecredentials.revocation.statuslist2021.StatusList2021RevocationService;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredential;
 import org.eclipse.edc.identityhub.spi.credential.request.model.HolderRequestState;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.CredentialUsage;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VcStatus;
+import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCredentialResource;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
+import org.eclipse.edc.identityhub.tests.fixtures.common.Endpoint;
 import org.eclipse.edc.identityhub.tests.fixtures.credentialservice.IdentityHub;
 import org.eclipse.edc.identityhub.tests.fixtures.issuerservice.IssuerService;
 import org.eclipse.edc.issuerservice.spi.holder.HolderService;
@@ -62,32 +67,42 @@ import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.result.Result;
 import org.eclipse.edc.spi.security.Vault;
+import org.eclipse.edc.spi.system.configuration.Config;
+import org.eclipse.edc.spi.system.configuration.ConfigFactory;
+import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.sql.testfixtures.PostgresqlEndToEndExtension;
+import org.eclipse.edc.token.spi.TokenValidationService;
 import org.eclipse.edc.validator.spi.ValidationResult;
 import org.hamcrest.Matchers;
 import org.jetbrains.annotations.NotNull;
 import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.BeforeAllCallback;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.text.ParseException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import static io.restassured.RestAssured.given;
 import static io.restassured.http.ContentType.JSON;
 import static jakarta.ws.rs.core.HttpHeaders.AUTHORIZATION;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.InstanceOfAssertFactories.LIST;
+import static org.assertj.core.api.InstanceOfAssertFactories.MAP;
 import static org.awaitility.Awaitility.await;
 import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC1_0_JWT;
 import static org.eclipse.edc.identityhub.verifiablecredentials.testfixtures.JwtCreationUtil.generateJwt;
+import static org.eclipse.edc.junit.assertions.AbstractResultAssert.assertThat;
 import static org.eclipse.edc.util.io.Ports.getFreePort;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.refEq;
@@ -102,10 +117,11 @@ public class DcpIssuanceFlowAllInOneTest {
     protected static final AttestationSourceFactory ATTESTATION_SOURCE_FACTORY = mock();
 
     protected static final Duration TIMEOUT = Duration.ofSeconds(60);
-    protected static final Duration INTERVAL = Duration.ofSeconds(1);
-    private static final ObjectMapper OBJECT_MAPPER = JacksonJsonLd.createObjectMapper()
+    protected static final Duration INTERVAL = Duration.ofMillis(100);
+    private static final ObjectMapper OBJECT_MAPPER = JacksonJsonLd.createObjectMapper().rebuild()
             .enable(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
-            .enable(DeserializationFeature.ACCEPT_EMPTY_ARRAY_AS_NULL_OBJECT);
+            .enable(DeserializationFeature.ACCEPT_EMPTY_ARRAY_AS_NULL_OBJECT)
+            .build();
 
     abstract static class Tests {
 
@@ -126,6 +142,15 @@ public class DcpIssuanceFlowAllInOneTest {
         private static String issuerDid;
         private static String participantDid;
 
+        /**
+         * The default renewal grace period (1 week) would put every credential permanently inside the renewal window,
+         * so all of them would be re-issued continuously. With 2 seconds, only the deliberately short-lived
+         * RenewalCredential (5s validity) is ever renewed.
+         */
+        static Config renewalConfig() {
+            return ConfigFactory.fromMap(Map.of("edc.iam.credential.renewal.graceperiod", "2"));
+        }
+
         @BeforeAll
         static void beforeAll(IssuerService issuer, IdentityHub identityHub) {
             var pipelineFactory = issuer.getService(AttestationSourceFactoryRegistry.class);
@@ -137,8 +162,8 @@ public class DcpIssuanceFlowAllInOneTest {
             issuerDid = issuer.didFor(ISSUER_ID);
 
             var services = List.of(
-                    issuer.createServiceEndpoint(ISSUER_ID),
-                    identityHub.createServiceEndpoint(PARTICIPANT_ID));
+                    issuer.createServiceEndpoint(ISSUER_ID, issuerDid),
+                    identityHub.createServiceEndpoint(PARTICIPANT_ID, issuerDid));
 
             var response = issuer.createParticipant(ISSUER_ID, issuerDid, issuerDid + "#key", services);
 
@@ -176,45 +201,55 @@ public class DcpIssuanceFlowAllInOneTest {
             var credentialDefinitionService = issuer.getService(CredentialDefinitionService.class);
             var attestationDefinitionService = issuer.getService(AttestationDefinitionService.class);
 
-            participantService.createHolder(Holder.Builder.newInstance().holderId(PARTICIPANT_ID).did(participantDid).holderName("Participant").participantContextId("participantContextId").build());
+            participantService.createHolder(Holder.Builder.newInstance().holderId(PARTICIPANT_ID).did(participantDid).holderName("Participant").participantContextId(ISSUER_ID).build());
 
             var attestationDefinition = AttestationDefinition.Builder.newInstance().id("attestation-id")
                     .attestationType("Attestation")
-                    .participantContextId("participantContextId")
+                    .participantContextId(ISSUER_ID)
                     .configuration(Map.of())
                     .build();
             attestationDefinitionService.createAttestation(attestationDefinition);
 
+            // the issuer supports both DCP profiles. The credentials are issued under the VCDM 1.1 profile, so that their
+            // status is held by a StatusList2021 credential
             var credentialDefinition = CredentialDefinition.Builder.newInstance()
                     .id("membershipCredential-id")
                     .credentialType("MembershipCredential")
                     .jsonSchemaUrl("https://example.com/schema")
                     .jsonSchema("{}")
                     .attestation(attestationDefinition.getId())
-                    .validity(Duration.ofSeconds(5).toSeconds()) // one second - trigger renewal
+                    .validity(Duration.ofHours(1).toSeconds())
                     .mapping(mappingDefinition)
                     .rule(new CredentialRuleDefinition("expression", ruleConfiguration))
-                    .participantContextId("participantContextId")
-                    .formatFrom(VC1_0_JWT)
+                    .participantContextId(ISSUER_ID)
+                    .profile("vc11-sl2021/jwt")
                     .build();
 
             credentialDefinitionService.createCredentialDefinition(credentialDefinition);
+
+            // a separate, short-lived credential type keeps the continuous renewal chain it spawns from interfering
+            // with the tests that expect their MembershipCredential to remain untouched
+            var renewalCredentialDefinition = CredentialDefinition.Builder.newInstance()
+                    .id("renewalCredential-id")
+                    .credentialType("RenewalCredential")
+                    .jsonSchemaUrl("https://example.com/schema")
+                    .jsonSchema("{}")
+                    .attestation(attestationDefinition.getId())
+                    .validity(Duration.ofSeconds(5).toSeconds()) // expires quickly - triggers renewal
+                    .mapping(mappingDefinition)
+                    .rule(new CredentialRuleDefinition("expression", ruleConfiguration))
+                    .participantContextId(ISSUER_ID)
+                    .profile("vc11-sl2021/jwt")
+                    .build();
+
+            credentialDefinitionService.createCredentialDefinition(renewalCredentialDefinition);
             return attestationDefinition;
         }
 
         @Test
+        @DisplayName("RT-01: request -> issue -> deliver round trip, with issuer and holder in one runtime")
         void testCredentialIssuance(IssuerService issuer, IdentityHub identityHub) {
-            var holderRequestId = UUID.randomUUID().toString();
-
-            identityHub.getIdentityEndpoint().baseRequest()
-                    .contentType(JSON)
-                    .header(new Header("x-api-key", participantToken))
-                    .body(createIssuanceRequest(holderRequestId))
-                    .post("/v1beta/participants/%s/credentials/request".formatted(PARTICIPANT_ID))
-                    .then()
-                    .log().ifValidationFails()
-                    .statusCode(201)
-                    .header("Location", Matchers.endsWith("/credentials/request/" + holderRequestId));
+            var holderRequestId = sendCredentialRequest(identityHub.getIdentityEndpoint(), createIssuanceRequest());
 
             // wait for the request status to be requested on the holder side
             await().pollInterval(INTERVAL)
@@ -246,7 +281,7 @@ public class DcpIssuanceFlowAllInOneTest {
                     assertThat(vc.getHolderId()).isEqualTo(participantDid);
                     assertThat(vc.getVerifiableCredential().credential().getCredentialStatus())
                             .hasSize(1)
-                            .allSatisfy(t -> assertThat(t.type()).isEqualTo("BitstringStatusListEntry"));
+                            .allSatisfy(t -> assertThat(t.type()).isEqualTo("StatusList2021Entry"));
                 });
                 assertThat(credentials).anySatisfy(vc -> {
                     assertThat(vc.getUsage()).isEqualTo(CredentialUsage.IssuanceTracking);
@@ -282,18 +317,9 @@ public class DcpIssuanceFlowAllInOneTest {
         }
 
         @Test
+        @DisplayName("RT-07: a credential nearing expiry is re-issued and the holder ends up holding the fresh one")
         void testRenewal(IssuerService issuer, IdentityHub identityHub) {
-            var holderRequestId = UUID.randomUUID().toString();
-
-            issuer.getIdentityEndpoint().baseRequest()
-                    .contentType(JSON)
-                    .header(new Header("x-api-key", participantToken))
-                    .body(createIssuanceRequest(holderRequestId))
-                    .post("/v1beta/participants/%s/credentials/request".formatted(PARTICIPANT_ID))
-                    .then()
-                    .log().ifValidationFails()
-                    .statusCode(201)
-                    .header("Location", Matchers.endsWith("/credentials/request/" + holderRequestId));
+            var holderRequestId = sendCredentialRequest(issuer.getIdentityEndpoint(), createIssuanceRequest("renewalCredential-id", "RenewalCredential"));
 
             // wait for the request status to be ISSUED on the holder side
             await().pollInterval(INTERVAL)
@@ -318,11 +344,23 @@ public class DcpIssuanceFlowAllInOneTest {
                                 .getContent())
                                 .hasSizeGreaterThanOrEqualTo(2);
 
-                        assertThat(store.query(QuerySpec.Builder.newInstance()
+                        var renewalCredentials = store.query(QuerySpec.Builder.newInstance()
                                         .filter(new Criterion("usage", "=", CredentialUsage.Holder.toString()))
                                         .build())
-                                .getContent())
-                                .hasSizeGreaterThanOrEqualTo(2);
+                                .getContent().stream()
+                                .filter(c -> c.getVerifiableCredential().credential().getType().contains("RenewalCredential"))
+                                .toList();
+                        assertThat(renewalCredentials).hasSizeGreaterThanOrEqualTo(2);
+
+                        // a delivered renewal supersedes the credential it replaces: only the newest credential remains
+                        // usable, previous generations are moved to EXPIRED and marked with their successor
+                        assertThat(renewalCredentials.stream()
+                                .filter(c -> c.getStateAsEnum() != VcStatus.EXPIRED && c.getStateAsEnum() != VcStatus.REVOKED))
+                                .hasSize(1);
+                        assertThat(renewalCredentials).anySatisfy(c -> {
+                            assertThat(c.getStateAsEnum()).isEqualTo(VcStatus.EXPIRED);
+                            assertThat(c.getMetadata()).containsKey(VerifiableCredentialResource.METADATA_SUPERSEDED_BY);
+                        });
 
                         // no issuance process should be in a state _other than_ DELIVERED
                         var query = QuerySpec.Builder.newInstance()
@@ -335,17 +373,49 @@ public class DcpIssuanceFlowAllInOneTest {
         }
 
         @Test
-        void testRevoke(IssuerService issuer, IdentityHub identityHub) throws ParseException {
-            var holderRequestId = UUID.randomUUID().toString();
+        @DisplayName("a re-issuance requested while the current credential is still valid supersedes it upon delivery")
+        void testReissuanceWithinValidity(IssuerService issuer, IdentityHub identityHub) {
+            var store = issuer.getService(CredentialStore.class);
+            var firstRequestId = sendCredentialRequest(identityHub.getIdentityEndpoint(), createIssuanceRequest());
 
-            issuer.getIdentityEndpoint().baseRequest()
-                    .contentType(JSON)
-                    .header(new Header("x-api-key", participantToken))
-                    .body(createIssuanceRequest(holderRequestId))
-                    .post("/v1beta/participants/%s/credentials/request".formatted(PARTICIPANT_ID))
-                    .then()
-                    .log().ifValidationFails()
-                    .statusCode(201);
+            await().pollInterval(INTERVAL)
+                    .atMost(TIMEOUT)
+                    .untilAsserted(() -> assertThat(identityHub.getCredentialRequestForParticipant(PARTICIPANT_ID, firstRequestId))
+                            .hasSize(1)
+                            .allSatisfy(t -> assertThat(t.getState()).isEqualTo(HolderRequestState.ISSUED.code())));
+
+            var activeCredentials = activeMembershipCredentials(store);
+            assertThat(activeCredentials).hasSize(1);
+            var firstCredential = activeCredentials.get(0);
+            assertThat(firstCredential.getStateAsEnum()).isEqualTo(VcStatus.ISSUED);
+            assertThat(firstCredential.getVerifiableCredential().credential().getExpirationDate()).isAfter(Instant.now());
+
+            // request re-issuance long before the first credential expires - once the fresh credential is delivered,
+            // two technically valid credentials exist on the holder, and only the newer one may remain usable
+            sendCredentialRequest(identityHub.getIdentityEndpoint(), createIssuanceRequest());
+
+            await().pollInterval(INTERVAL)
+                    .atMost(TIMEOUT)
+                    .untilAsserted(() -> {
+                        var active = activeMembershipCredentials(store);
+                        assertThat(active).hasSize(1);
+                        var newCredential = active.get(0);
+                        assertThat(newCredential.getId()).isNotEqualTo(firstCredential.getId());
+                        assertThat(newCredential.getStateAsEnum()).isEqualTo(VcStatus.ISSUED);
+
+                        var supersededResult = store.findById(firstCredential.getParticipantContextId(), firstCredential.getId());
+                        assertThat(supersededResult.succeeded()).isTrue();
+                        var superseded = supersededResult.getContent();
+                        assertThat(superseded.getVerifiableCredential().credential().getExpirationDate()).isAfter(Instant.now());
+                        assertThat(superseded.getStateAsEnum()).isEqualTo(VcStatus.EXPIRED);
+                        assertThat(superseded.getMetadata()).containsEntry(VerifiableCredentialResource.METADATA_SUPERSEDED_BY, newCredential.getId());
+                    });
+        }
+
+        @Test
+        @DisplayName("RT-05: revoking an issued credential flips its published status list, observable by a verifier")
+        void testRevoke(IssuerService issuer, IdentityHub identityHub) throws ParseException {
+            var holderRequestId = sendCredentialRequest(issuer.getIdentityEndpoint(), createIssuanceRequest());
 
             await().pollInterval(INTERVAL)
                     .atMost(TIMEOUT)
@@ -358,14 +428,20 @@ public class DcpIssuanceFlowAllInOneTest {
 
             var keyId = SignedJWT.parse(issuer.getStatusListCredential().getVerifiableCredential().rawVc()).getHeader().getKeyID();
             assertThat(keyId).isNotNull();
+            assertIsVcdm11StatusList2021(issuer.getStatusListCredential());
 
             var credentials = issuer.getHolderCredentials(participantDid, PARTICIPANT_ID, participantToken);
 
             var credentialId = credentials.getString("[0].id");
+            var credentialStatus = identityHub.getCredential(credentialId).orElseThrow()
+                    .getVerifiableCredential().credential().getCredentialStatus().get(0);
+            // a verifier downloads the published status list credential, and validates it, like the Connector does
+            assertThat(revocationService(identityHub).checkValidity(credentialStatus)).isSucceeded();
+
             issuer.getAdminEndpoint().baseRequest()
                     .header("x-api-key", participantToken)
                     .contentType(ContentType.JSON)
-                    .post("/v1beta/participants/{participantContextId}/credentials/{credentialId}/revoke",
+                    .post("/v1/participants/{participantContextId}/credentials/{credentialId}/revoke",
                             PARTICIPANT_ID, credentialId)
                     .then()
                     .log().ifValidationFails().statusCode(204);
@@ -377,9 +453,38 @@ public class DcpIssuanceFlowAllInOneTest {
 
             var afterRevocationKeyId = SignedJWT.parse(issuer.getStatusListCredential().getVerifiableCredential().rawVc()).getHeader().getKeyID();
             assertThat(afterRevocationKeyId).isEqualTo(keyId);
+            assertIsVcdm11StatusList2021(issuer.getStatusListCredential());
+            assertThat(revocationService(identityHub).checkValidity(credentialStatus)).isFailed()
+                    .detail().startsWith("Credential status is 'revocation'");
+        }
+
+        /**
+         * Asserts that the status list credential of the VCDM 1.1 credentials is a StatusList2021 credential, secured as a
+         * VC-JWT like them: the credential is the "vc" claim of the JWT.
+         */
+        private void assertIsVcdm11StatusList2021(VerifiableCredentialResource statusListCredential) throws ParseException {
+            assertThat(statusListCredential.getVerifiableCredential().format()).isEqualTo(VC1_0_JWT);
+            var jwt = SignedJWT.parse(statusListCredential.getVerifiableCredential().rawVc());
+            var vc = jwt.getJWTClaimsSet().getJSONObjectClaim("vc");
+            assertThat(vc.get("@context")).asInstanceOf(LIST).containsExactly("https://www.w3.org/2018/credentials/v1", "https://w3id.org/vc/status-list/2021/v1");
+            assertThat(vc.get("type")).asInstanceOf(LIST).containsExactly("VerifiableCredential", "StatusList2021Credential");
+            assertThat(vc.get("credentialSubject")).asInstanceOf(MAP)
+                    .containsEntry("type", "StatusList2021")
+                    .containsEntry("statusPurpose", "revocation")
+                    .containsKey("encodedList");
+        }
+
+        /**
+         * A revocation service without a cache, that downloads the status list credential each time.
+         */
+        private StatusList2021RevocationService revocationService(IdentityHub identityHub) {
+            return new StatusList2021RevocationService(identityHub.getService(TypeManager.class).getMapper(), 0, List.of("*/*"),
+                    identityHub.getService(EdcHttpClient.class), identityHub.getService(TokenValidationService.class),
+                    identityHub.getService(DidPublicKeyResolver.class));
         }
 
         @Test
+        @DisplayName("CS-PRES-08: a scope query by credential type returns a VP containing the issued credential")
         void testPresentationQuery(IssuerService issuer, IdentityHub identityHub) throws JOSEException, ParseException {
             // set up consumer DID
             var consumerDid = "did:example:consumer";
@@ -394,21 +499,13 @@ public class DcpIssuanceFlowAllInOneTest {
                             .controller(consumerDid)
                             .type("JsonWebKey2020")
                             .build()))
+                    // the consumer signs its ID token with this key
+                    .capabilityInvocation(List.of(consumerDid + "#key"))
                     .build()));
             issuer.getService(DidResolverRegistry.class).register(exampleResolverMock);
 
             // issue credential to holder
-            var holderRequestId = UUID.randomUUID().toString();
-
-            issuer.getIdentityEndpoint().baseRequest()
-                    .contentType(JSON)
-                    .header(new Header("x-api-key", participantToken))
-                    .body(createIssuanceRequest(holderRequestId))
-                    .post("/v1beta/participants/%s/credentials/request".formatted(PARTICIPANT_ID))
-                    .then()
-                    .log().ifValidationFails()
-                    .statusCode(201)
-                    .header("Location", Matchers.endsWith("/credentials/request/" + holderRequestId));
+            var holderRequestId = sendCredentialRequest(issuer.getIdentityEndpoint(), createIssuanceRequest());
 
             // wait for the request status to be requested on the holder side
             await().pollInterval(INTERVAL)
@@ -460,14 +557,48 @@ public class DcpIssuanceFlowAllInOneTest {
 
         }
 
-        private @NonNull Map<String, Object> createIssuanceRequest(String holderRequestId) {
+        /**
+         * The holder's stored MembershipCredentials that are still usable in DCP interactions, i.e. neither expired nor revoked.
+         */
+        private List<VerifiableCredentialResource> activeMembershipCredentials(CredentialStore store) {
+            return store.query(QuerySpec.Builder.newInstance()
+                            .filter(new Criterion("usage", "=", CredentialUsage.Holder.toString()))
+                            .build())
+                    .getContent().stream()
+                    .filter(c -> c.getVerifiableCredential().credential().getType().contains("MembershipCredential"))
+                    .filter(c -> c.getStateAsEnum() != VcStatus.EXPIRED && c.getStateAsEnum() != VcStatus.REVOKED)
+                    .toList();
+        }
+
+        /**
+         * Sends a credential request via the Identity API.
+         *
+         * @return the holderPid that IdentityHub assigned to the request
+         */
+        private String sendCredentialRequest(Endpoint identityEndpoint, Map<String, Object> request) {
+            var location = identityEndpoint.baseRequest()
+                    .contentType(JSON)
+                    .header(new Header("x-api-key", participantToken))
+                    .body(request)
+                    .post("/v1/participants/%s/credentials/request".formatted(PARTICIPANT_ID))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(201)
+                    .extract().header("Location");
+            return location.substring(location.lastIndexOf('/') + 1);
+        }
+
+        private @NonNull Map<String, Object> createIssuanceRequest() {
+            return createIssuanceRequest("membershipCredential-id", "MembershipCredential");
+        }
+
+        private @NonNull Map<String, Object> createIssuanceRequest(String credentialDefinitionId, String credentialType) {
             return Map.of(
                     "issuerDid", issuerDid,
-                    "holderPid", holderRequestId,
                     "credentials", List.of(Map.of(
-                            "id", "membershipCredential-id",
+                            "id", credentialDefinitionId,
                             "format", VC1_0_JWT.name(),
-                            "type", "MembershipCredential"
+                            "type", credentialType
                     ))
             );
         }
@@ -513,6 +644,7 @@ public class DcpIssuanceFlowAllInOneTest {
                 .endpoints(ENDPOINTS.build())
                 .configurationProvider(DefaultRuntimes.Issuer::config)
                 .configurationProvider(DefaultRuntimes.IdentityHub::config)
+                .configurationProvider(Tests::renewalConfig)
                 .paramProvider(IdentityHub.class, IdentityHub::forContext)
                 .paramProvider(IssuerService.class, IssuerService::forContext)
                 .build();
@@ -522,11 +654,11 @@ public class DcpIssuanceFlowAllInOneTest {
     @EndToEndTest
     class Postgres extends Tests {
 
+        static final String ISSUER = "issuer";
+
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String ISSUER = "issuer";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension RUNTIME_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -536,11 +668,11 @@ public class DcpIssuanceFlowAllInOneTest {
                 .endpoints(ENDPOINTS.build())
                 .configurationProvider(DefaultRuntimes.Issuer::config)
                 .configurationProvider(DefaultRuntimes.IdentityHub::config)
+                .configurationProvider(Tests::renewalConfig)
                 .configurationProvider(() -> POSTGRESQL_EXTENSION.configFor(ISSUER))
                 .paramProvider(IdentityHub.class, IdentityHub::forContext)
                 .paramProvider(IssuerService.class, IssuerService::forContext)
                 .build();
-
         @Order(1) // must be the first extension to be evaluated since it starts the DB server
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {

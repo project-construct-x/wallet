@@ -18,6 +18,7 @@ import io.restassured.http.Header;
 import org.eclipse.edc.api.authentication.OauthServerEndToEndExtension;
 import org.eclipse.edc.iam.decentralizedclaims.sts.spi.store.StsAccountStore;
 import org.eclipse.edc.iam.did.spi.document.DidDocument;
+import org.eclipse.edc.iam.did.spi.document.Service;
 import org.eclipse.edc.identityhub.spi.did.events.DidDocumentPublished;
 import org.eclipse.edc.identityhub.spi.did.events.DidDocumentUnpublished;
 import org.eclipse.edc.identityhub.spi.did.store.DidResourceStore;
@@ -25,6 +26,7 @@ import org.eclipse.edc.identityhub.spi.keypair.store.KeyPairResourceStore;
 import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipantContextService;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.IdentityHubParticipantContext;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.credentialservice.IdentityHub;
 import org.eclipse.edc.junit.annotations.EndToEndTest;
 import org.eclipse.edc.junit.annotations.PostgresqlIntegrationTest;
@@ -42,8 +44,11 @@ import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.BeforeAllCallback;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
+import java.util.Base64;
 
 import static io.restassured.http.ContentType.JSON;
 import static java.util.stream.IntStream.range;
@@ -70,15 +75,15 @@ public class DidManagementApiEndToEndTest {
         void tearDown(IdentityHubParticipantContextService pcService, DidResourceStore didResourceStore, KeyPairResourceStore keyPairResourceStore, StsAccountStore stsAccountStore) {
             // purge all users, dids, keypairs
 
-            pcService.query(QuerySpec.max()).getContent()
+            pcService.query(QuerySpec.none()).getContent()
                     .forEach(pc -> pcService.deleteParticipantContext(pc.getParticipantContextId()).orElseThrow(f -> new EdcException(f.getFailureDetail())));
 
-            didResourceStore.query(QuerySpec.max()).forEach(dr -> didResourceStore.deleteById(dr.getDid()).orElseThrow(f -> new EdcException(f.getFailureDetail())));
+            didResourceStore.query(QuerySpec.none()).forEach(dr -> didResourceStore.deleteById(dr.getDid()).orElseThrow(f -> new EdcException(f.getFailureDetail())));
 
-            keyPairResourceStore.query(QuerySpec.max()).getContent()
+            keyPairResourceStore.query(QuerySpec.none()).getContent()
                     .forEach(kpr -> keyPairResourceStore.deleteById(kpr.getId()).orElseThrow(f -> new EdcException(f.getFailureDetail())));
 
-            stsAccountStore.findAll(QuerySpec.max())
+            stsAccountStore.findAll(QuerySpec.none())
                     .forEach(sts -> stsAccountStore.deleteById(sts.getId()).orElseThrow(f -> new EdcException(f.getFailureDetail())));
         }
 
@@ -110,7 +115,7 @@ public class DidManagementApiEndToEndTest {
                                "did": "did:web:user1"
                             }
                             """)
-                    .post("/v1beta/participants/%s/dids/publish".formatted(PARTICIPANT_CONTEXT_ID))
+                    .post("/v1/participants/%s/dids/publish".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403)
@@ -139,7 +144,7 @@ public class DidManagementApiEndToEndTest {
                                            "did": "%s"
                                         }
                                         """.formatted(did))
-                                .post("/v1beta/participants/%s/dids/publish".formatted(PARTICIPANT_CONTEXT_ID))
+                                .post("/v1/participants/%s/dids/publish".formatted(PARTICIPANT_CONTEXT_ID))
                                 .then()
                                 .log().ifValidationFails()
                                 .statusCode(204)
@@ -162,7 +167,7 @@ public class DidManagementApiEndToEndTest {
             router.registerSync(DidDocumentPublished.class, subscriber);
 
             var did = "did:web:" + PARTICIPANT_CONTEXT_ID;
-            var p = identityHub.buildParticipantManifest(PARTICIPANT_CONTEXT_ID, PARTICIPANT_CONTEXT_ID + "-key")
+            var p = identityHub.buildParticipantManifest(PARTICIPANT_CONTEXT_ID, did + "#" + PARTICIPANT_CONTEXT_ID + "-key")
                     .active(false)
                     .did(did)
                     .build();
@@ -180,7 +185,7 @@ public class DidManagementApiEndToEndTest {
                                            "did": "%s"
                                         }
                                         """.formatted(did))
-                                .post("/v1beta/participants/%s/dids/publish".formatted(PARTICIPANT_CONTEXT_ID))
+                                .post("/v1/participants/%s/dids/publish".formatted(PARTICIPANT_CONTEXT_ID))
                                 .then()
                                 .log().ifValidationFails()
                                 .statusCode(400)
@@ -189,6 +194,68 @@ public class DidManagementApiEndToEndTest {
                         // verify that the publish event was fired twice
                         verifyNoInteractions(subscriber);
                     });
+        }
+
+        @Test
+        void addEndpoint(IdentityHub identityHub) {
+            var userAuth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+            var did = "did:web:" + PARTICIPANT_CONTEXT_ID;
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(userAuth)
+                    .body(new Service(did + "#new-service", "TestService", "https://test.com/service"))
+                    .post("/v1/participants/%s/dids/%s/endpoints".formatted(PARTICIPANT_CONTEXT_ID, encode(did)))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(204);
+
+            assertThat(identityHub.getDidForParticipant(PARTICIPANT_CONTEXT_ID)).hasSize(1)
+                    .allSatisfy(doc -> assertThat(doc.getService()).extracting(Service::getId).contains(did + "#new-service"));
+        }
+
+        @ParameterizedTest(name = "{0}")
+        @ValueSource(strings = {
+                "{\"id\": \"new-service\", \"type\": \"TestService\", \"serviceEndpoint\": \"https://test.com/service\"}",
+                "{\"id\": \"did:web:user1#new-service\", \"serviceEndpoint\": \"https://test.com/service\"}",
+                "{\"id\": \"did:web:user1#new-service\", \"type\": \"TestService\"}"
+        })
+        void addEndpoint_whenInvalid_expect400(String service, IdentityHub identityHub) {
+            var userAuth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+            var did = "did:web:" + PARTICIPANT_CONTEXT_ID;
+            var servicesBefore = identityHub.getDidForParticipant(PARTICIPANT_CONTEXT_ID).stream().flatMap(doc -> doc.getService().stream()).map(Service::getId).toList();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(userAuth)
+                    .body(service)
+                    .post("/v1/participants/%s/dids/%s/endpoints".formatted(PARTICIPANT_CONTEXT_ID, encode(did)))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
+
+            assertThat(identityHub.getDidForParticipant(PARTICIPANT_CONTEXT_ID)).hasSize(1)
+                    .allSatisfy(doc -> assertThat(doc.getService()).extracting(Service::getId).containsExactlyElementsOf(servicesBefore));
+        }
+
+        @Test
+        void addEndpoint_whenIdExists_expect409(IdentityHub identityHub) {
+            var userAuth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+            var did = "did:web:" + PARTICIPANT_CONTEXT_ID;
+            var existingId = identityHub.getDidForParticipant(PARTICIPANT_CONTEXT_ID).stream().flatMap(doc -> doc.getService().stream()).map(Service::getId).findFirst().orElseThrow();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(userAuth)
+                    .body(new Service(existingId, "TestService", "https://test.com/service"))
+                    .post("/v1/participants/%s/dids/%s/endpoints".formatted(PARTICIPANT_CONTEXT_ID, encode(did)))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(409);
+        }
+
+        private String encode(String did) {
+            return Base64.getUrlEncoder().encodeToString(did.getBytes());
         }
 
         @Test
@@ -214,7 +281,7 @@ public class DidManagementApiEndToEndTest {
                                "did": "%s"
                             }
                             """.formatted(did))
-                    .post("/v1beta/participants/%s/dids/unpublish".formatted(PARTICIPANT_CONTEXT_ID))
+                    .post("/v1/participants/%s/dids/unpublish".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403)
@@ -242,7 +309,7 @@ public class DidManagementApiEndToEndTest {
                                "did": "did:web:%s"
                             }
                             """.formatted(PARTICIPANT_CONTEXT_ID))
-                    .post("/v1beta/participants/%s/dids/unpublish".formatted(PARTICIPANT_CONTEXT_ID))
+                    .post("/v1/participants/%s/dids/unpublish".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -253,7 +320,7 @@ public class DidManagementApiEndToEndTest {
         }
 
         @Test
-        void unpublishDid_withUserToken(IdentityHub identityHub, EventRouter router, IdentityHubParticipantContextService participantContextService) {
+        void unpublishDid_withUserToken_whenParticipantDeactivated_expect401(IdentityHub identityHub, EventRouter router, IdentityHubParticipantContextService participantContextService) {
             var subscriber = mock(EventSubscriber.class);
             router.registerSync(DidDocumentUnpublished.class, subscriber);
 
@@ -263,21 +330,21 @@ public class DidManagementApiEndToEndTest {
             participantContextService.updateParticipant(user, IdentityHubParticipantContext::deactivate);
 
             reset(subscriber);
+            // a deactivated participant context cannot use the API any more, only an admin can
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
+                    .accept(JSON)
                     .header(userAuth)
                     .body("""
                             {
                                "did": "did:web:%s"
                             }
                             """.formatted(PARTICIPANT_CONTEXT_ID))
-                    .post("/v1beta/participants/%s/dids/unpublish".formatted(user))
+                    .post("/v1/participants/%s/dids/unpublish".formatted(user))
                     .then()
                     .log().ifValidationFails()
-                    .statusCode(204)
-                    .body(Matchers.notNullValue());
+                    .statusCode(401);
 
-            // verify that the unpublish event was fired
             verifyNoInteractions(subscriber);
         }
 
@@ -299,7 +366,7 @@ public class DidManagementApiEndToEndTest {
                                "did": "%s"
                             }
                             """.formatted(did))
-                    .post("/v1beta/participants/%s/dids/unpublish".formatted(user))
+                    .post("/v1/participants/%s/dids/unpublish".formatted(user))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(400)
@@ -326,10 +393,53 @@ public class DidManagementApiEndToEndTest {
                                "did": "did:web:%s"
                             }
                             """.formatted(user1))
-                    .post("/v1beta/participants/%s/dids/state".formatted(user1))
+                    .post("/v1/participants/%s/dids/state".formatted(user1))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
+        }
+
+        @Test
+        void publishDid_unknownDid_expect404(IdentityHub identityHub) {
+            var userAuth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(userAuth)
+                    .body("""
+                            {
+                               "did": "did:web:does-not-exist"
+                            }
+                            """)
+                    .post("/v1/participants/%s/dids/publish".formatted(PARTICIPANT_CONTEXT_ID))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(404);
+        }
+
+        @Test
+        void queryDids_onlyReturnsOwnDocuments(IdentityHub identityHub) {
+            identityHub.createParticipant("user2");
+            var userAuth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+
+            var docs = identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(userAuth)
+                    .body("""
+                            {
+                               "offset": 0,
+                               "limit": 1,
+                               "sortField": "did",
+                               "sortOrder": "DESC"
+                            }
+                            """)
+                    .post("/v1/participants/%s/dids/query".formatted(PARTICIPANT_CONTEXT_ID))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(200)
+                    .extract().body().as(DidDocument[].class);
+
+            assertThat(docs).extracting(DidDocument::getId).containsExactly("did:web:" + PARTICIPANT_CONTEXT_ID);
         }
 
         @Test
@@ -340,7 +450,7 @@ public class DidManagementApiEndToEndTest {
             var docs = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserAuth)
-                    .get("/v1beta/dids")
+                    .get("/v1/dids")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -357,7 +467,7 @@ public class DidManagementApiEndToEndTest {
             var docs = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserKey)
-                    .get("/v1beta/dids")
+                    .get("/v1/dids")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -374,7 +484,7 @@ public class DidManagementApiEndToEndTest {
             var docs = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserAuth)
-                    .get("/v1beta/dids?offset=5&limit=10")
+                    .get("/v1/dids?offset=5&limit=10")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -391,7 +501,7 @@ public class DidManagementApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(attackerToken)
-                    .get("/v1beta/dids")
+                    .get("/v1/dids")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
@@ -423,18 +533,16 @@ public class DidManagementApiEndToEndTest {
     @Nested
     @PostgresqlIntegrationTest
     class Postgres extends Tests {
+        static final String DB_NAME = "runtime";
 
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String DB_NAME = "runtime";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(DB_NAME);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension IDENTITY_HUB_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -455,9 +563,7 @@ public class DidManagementApiEndToEndTest {
     @Nested
     @EndToEndTest
     class InMemoryOauth2 extends Tests {
-
-        private static final String ISSUER = "issuer";
-
+        static final String ISSUER = "issuer";
         @Order(0)
         @RegisterExtension
         static final OauthServerEndToEndExtension OAUTH_2_EXTENSION = OauthServerEndToEndExtension.Builder.newInstance()
@@ -484,25 +590,22 @@ public class DidManagementApiEndToEndTest {
     @Nested
     @EndToEndTest
     class PostgresOauth2 extends Tests {
+        static final String ISSUER = "issuer";
+        static final String DB_NAME = "runtime";
 
-        @Order(0)
-        @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-
-        private static final String ISSUER = "issuer";
         @Order(0)
         @RegisterExtension
         static final OauthServerEndToEndExtension OAUTH_2_EXTENSION = OauthServerEndToEndExtension.Builder.newInstance()
                 .issuer(ISSUER)
                 .build();
-
-        private static final String DB_NAME = "runtime";
+        @Order(0)
+        @RegisterExtension
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(DB_NAME);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension IDENTITY_HUB_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -514,6 +617,7 @@ public class DidManagementApiEndToEndTest {
                 .configurationProvider(OAUTH_2_EXTENSION::getConfig)
                 .paramProvider(IdentityHub.class, IdentityHub::forContext)
                 .build();
+
 
         @Override
         protected Header authorizeUser(String participantContextId, IdentityHub identityHub) {

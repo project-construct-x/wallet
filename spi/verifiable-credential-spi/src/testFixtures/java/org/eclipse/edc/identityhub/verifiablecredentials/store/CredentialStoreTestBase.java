@@ -16,7 +16,9 @@ package org.eclipse.edc.identityhub.verifiablecredentials.store;
 
 import org.assertj.core.api.Assertions;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat;
+import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialStatus;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialSubject;
+import org.eclipse.edc.iam.verifiablecredentials.spi.model.DataModelVersion;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.Issuer;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredential;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredentialContainer;
@@ -25,6 +27,7 @@ import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCre
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
 import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
+import org.eclipse.edc.spi.query.SortOrder;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.Test;
 
@@ -114,6 +117,61 @@ public abstract class CredentialStoreTestBase {
         var result2 = getStore().create(credential);
 
         assertThat(result2).isFailed().detail().contains("already exists");
+    }
+
+    @Test
+    void create_whenIdExistsInOtherParticipantContext_shouldSucceed() {
+        var credential = createCredential();
+        getStore().create(credential);
+
+        var other = createCredentialBuilder().id(credential.getId()).participantContextId("other-participant").holderId("other-holder").build();
+
+        assertThat(getStore().create(other)).isSucceeded();
+        assertThat(getStore().findById(TEST_PARTICIPANT_CONTEXT_ID, credential.getId())).isSucceeded()
+                .extracting(VerifiableCredentialResource::getHolderId).isEqualTo("test-holder");
+        assertThat(getStore().findById("other-participant", credential.getId())).isSucceeded()
+                .extracting(VerifiableCredentialResource::getHolderId).isEqualTo("other-holder");
+    }
+
+    @Test
+    void findById_whenOwnedByOtherParticipantContext_shouldReturnNotFound() {
+        var credential = createCredential();
+        getStore().create(credential);
+
+        assertThat(getStore().findById("other-participant", credential.getId())).isFailed()
+                .detail().contains("does not exist");
+    }
+
+    @Test
+    void findById_returnsCredentialUnchanged() {
+        // shaped like a credential the IssuerService issues: it keeps no signed credential, and signs the stored one again
+        // when a delivery has to be repeated, so nothing about it may get lost in the store
+        var credential = VerifiableCredential.Builder.newInstance()
+                .id(UUID.randomUUID().toString())
+                .contexts(List.of("https://www.w3.org/2018/credentials/v1", "https://w3id.org/example/v1"))
+                .types(List.of("VerifiableCredential", "MembershipCredential"))
+                .issuer(new Issuer("did:web:issuer"))
+                .dataModelVersion(DataModelVersion.V_1_1)
+                .issuanceDate(Instant.parse("2026-01-01T10:00:00Z"))
+                .expirationDate(Instant.parse("2027-01-01T10:00:00Z"))
+                .credentialSubject(CredentialSubject.Builder.newInstance()
+                        .id("did:web:holder")
+                        .claim("membership", Map.of("since", "2023-01-01", "level", "gold"))
+                        .build())
+                .credentialStatus(new CredentialStatus("https://issuer.example/status/1#42", "BitstringStatusListEntry", Map.of(
+                        "statusPurpose", "revocation",
+                        "statusListIndex", 42,
+                        "statusListCredential", "https://issuer.example/status/1")))
+                .build();
+        var resource = createCredentialBuilder()
+                .credential(new VerifiableCredentialContainer(null, CredentialFormat.VC1_0_JWT, credential))
+                .build();
+        getStore().create(resource);
+
+        assertThat(getStore().findById(TEST_PARTICIPANT_CONTEXT_ID, resource.getId())).isSucceeded()
+                .satisfies(found -> Assertions.assertThat(found.getVerifiableCredential().credential())
+                        .usingRecursiveComparison()
+                        .isEqualTo(credential));
     }
 
     @Test
@@ -368,6 +426,50 @@ public abstract class CredentialStoreTestBase {
     }
 
     @Test
+    void query_byMetadata_withEqualOperator() {
+        var expectedCred = createCredentialBuilder()
+                .metadata(VerifiableCredentialResource.METADATA_CREDENTIAL_OBJECT_ID, "credential-object-1")
+                .build();
+        var otherCred = createCredentialBuilder()
+                .metadata(VerifiableCredentialResource.METADATA_CREDENTIAL_OBJECT_ID, "credential-object-2")
+                .build();
+
+        getStore().create(expectedCred);
+        getStore().create(otherCred);
+
+        var query = QuerySpec.Builder.newInstance()
+                .filter(new Criterion("metadata.%s".formatted(VerifiableCredentialResource.METADATA_CREDENTIAL_OBJECT_ID), "=", "credential-object-1"))
+                .build();
+
+        assertThat(getStore().query(query)).isSucceeded()
+                .satisfies(str -> Assertions.assertThat(str).hasSize(1)
+                        .usingRecursiveFieldByFieldElementComparator()
+                        .containsExactly(expectedCred));
+    }
+
+    @Test
+    void query_byIssuerId() {
+        var expectedCred = createCredentialBuilder()
+                .issuerId("did:web:issuer-1")
+                .build();
+        var otherCred = createCredentialBuilder()
+                .issuerId("did:web:issuer-2")
+                .build();
+
+        getStore().create(expectedCred);
+        getStore().create(otherCred);
+
+        var query = QuerySpec.Builder.newInstance()
+                .filter(new Criterion("issuerId", "=", "did:web:issuer-1"))
+                .build();
+
+        assertThat(getStore().query(query)).isSucceeded()
+                .satisfies(str -> Assertions.assertThat(str).hasSize(1)
+                        .usingRecursiveFieldByFieldElementComparator()
+                        .containsExactly(expectedCred));
+    }
+
+    @Test
     void query_noQuerySpec() {
         var resources = range(0, 5)
                 .mapToObj(i -> createCredentialBuilder().id("id" + i).build())
@@ -482,6 +584,62 @@ public abstract class CredentialStoreTestBase {
     }
 
     @Test
+    void queryForUpdate_byParticipantIdAndJsonProperty() {
+        var creds = createCredentials();
+
+        // shaped like the lookup of an issuer's status list credentials
+        var expectedCred = createCredentialBuilder()
+                .participantContextId("another-participant")
+                .credential(new VerifiableCredentialContainer(EXAMPLE_VC, CredentialFormat.VC1_0_LD, createVerifiableCredential()
+                        .credentialSubject(CredentialSubject.Builder.newInstance()
+                                .claim("type", "BitstringStatusList")
+                                .build())
+                        .build()))
+                .build();
+        creds.add(expectedCred);
+        creds.forEach(getStore()::create);
+
+        var query = queryByParticipantContextId("another-participant")
+                .filter(new Criterion("verifiableCredential.credential.credentialSubject.type", "=", "BitstringStatusList"))
+                .build();
+
+        assertThat(getStore().queryForUpdate(query)).isSucceeded()
+                .satisfies(str -> Assertions.assertThat(str).hasSize(1)
+                        .usingRecursiveFieldByFieldElementComparator()
+                        .containsExactly(expectedCred));
+    }
+
+    @Test
+    void queryForUpdate_sortedByTimestamp() {
+        var newest = createCredentialBuilder().timestamp(3000).build();
+        var oldest = createCredentialBuilder().timestamp(1000).build();
+        var middle = createCredentialBuilder().timestamp(2000).build();
+        List.of(newest, oldest, middle).forEach(getStore()::create);
+
+        var query = QuerySpec.Builder.newInstance()
+                .sortField("timestamp")
+                .sortOrder(SortOrder.ASC)
+                .build();
+
+        assertThat(getStore().queryForUpdate(query)).isSucceeded()
+                .satisfies(str -> Assertions.assertThat(str)
+                        .extracting(VerifiableCredentialResource::getId)
+                        .containsExactly(oldest.getId(), middle.getId(), newest.getId()));
+    }
+
+    @Test
+    void queryForUpdate_whenNotFound() {
+        createCredentials().forEach(getStore()::create);
+
+        var query = QuerySpec.Builder.newInstance()
+                .filter(new Criterion("id", "=", "not-exist"))
+                .build();
+
+        assertThat(getStore().queryForUpdate(query)).isSucceeded()
+                .satisfies(str -> Assertions.assertThat(str).isEmpty());
+    }
+
+    @Test
     void update() {
         var credential = createCredentialBuilder();
         var result = getStore().create(credential.build());
@@ -501,6 +659,18 @@ public abstract class CredentialStoreTestBase {
     }
 
     @Test
+    void update_whenParticipantContextChanges_shouldReturnNotFound() {
+        var credential = createCredential();
+        getStore().create(credential);
+
+        var moved = createCredentialBuilder().id(credential.getId()).participantContextId("other-participant").build();
+
+        assertThat(getStore().update(moved)).isFailed().detail().contains("does not exist");
+        assertThat(getStore().findById(TEST_PARTICIPANT_CONTEXT_ID, credential.getId())).isSucceeded()
+                .extracting(VerifiableCredentialResource::getParticipantContextId).isEqualTo(TEST_PARTICIPANT_CONTEXT_ID);
+    }
+
+    @Test
     void update_whenNotExists() {
         var credential = createCredentialBuilder();
         var updateRes = getStore().update(credential.state(VcStatus.ISSUED).id("another-id").build());
@@ -512,14 +682,24 @@ public abstract class CredentialStoreTestBase {
         var credential = createCredential();
         getStore().create(credential);
 
-        var deleteRes = getStore().deleteById(credential.getId());
+        var deleteRes = getStore().deleteById(TEST_PARTICIPANT_CONTEXT_ID, credential.getId());
         assertThat(deleteRes).isSucceeded();
     }
 
     @Test
     void delete_whenNotExists() {
-        assertThat(getStore().deleteById("not-exist")).isFailed()
+        assertThat(getStore().deleteById(TEST_PARTICIPANT_CONTEXT_ID, "not-exist")).isFailed()
                 .detail().contains("with ID 'not-exist' does not exist.");
+    }
+
+    @Test
+    void delete_whenOwnedByOtherParticipantContext_shouldReturnNotFound() {
+        var credential = createCredential();
+        getStore().create(credential);
+
+        assertThat(getStore().deleteById("other-participant", credential.getId())).isFailed()
+                .detail().contains("does not exist");
+        assertThat(getStore().findById(TEST_PARTICIPANT_CONTEXT_ID, credential.getId())).isSucceeded();
     }
 
     protected abstract CredentialStore getStore();

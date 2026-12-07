@@ -25,17 +25,24 @@ import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.sql.QueryExecutor;
 import org.eclipse.edc.sql.bootstrapper.SqlSchemaBootstrapper;
-import org.eclipse.edc.sql.lease.spi.SqlLeaseContextBuilderProvider;
 import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import java.time.Clock;
 
-@Extension(value = SqlCredentialOfferStoreExtension.NAME)
-public class SqlCredentialOfferStoreExtension implements ServiceExtension {
-    public static final String NAME = "Issuance Process SQL Store Extension";
+import static org.eclipse.edc.sql.SqlPersistenceFeature.FEATURE_KEY;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.POSTGRES;
 
-    @Setting(description = "The datasource to be used", defaultValue = DataSourceRegistry.DEFAULT_DATASOURCE, key = "edc.sql.store.credentialrequest.datasource")
+/**
+ * Provides the SQL-backed {@link CredentialOfferStore} and registers its schema with the {@link SqlSchemaBootstrapper}.
+ * Falls back to the {@link PostgresDialectStatements} if no {@link CredentialOfferStoreStatements} are provided. The
+ * store leases offers in the name of the runtime ID. Bound to {@code edc.feature.persistence=postgres}.
+ */
+@Extension(value = SqlCredentialOfferStoreExtension.NAME, featureKey = FEATURE_KEY, featureValue = POSTGRES)
+public class SqlCredentialOfferStoreExtension implements ServiceExtension {
+    public static final String NAME = "Holder Credential Offer SQL Store Extension";
+
+    @Setting(description = "The datasource to be used", defaultValue = DataSourceRegistry.DEFAULT_DATASOURCE, key = "edc.sql.store.credentialoffer.datasource")
     private String dataSourceName;
 
     @Inject
@@ -52,9 +59,6 @@ public class SqlCredentialOfferStoreExtension implements ServiceExtension {
     private SqlSchemaBootstrapper sqlSchemaBootstrapper;
 
     @Inject
-    private SqlLeaseContextBuilderProvider contextBuilderProvider;
-
-    @Inject
     private Clock clock;
 
 
@@ -65,12 +69,12 @@ public class SqlCredentialOfferStoreExtension implements ServiceExtension {
 
     @Provider
     public CredentialOfferStore createSqlStore(ServiceExtensionContext context) {
-        return new SqlCredentialOfferStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager.getMapper(),
-                queryExecutor, getStatementImpl(), contextBuilderProvider.createContextBuilder(getStatementImpl().getCredentialOffersTable()));
+        return new SqlCredentialOfferStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager::getMapper,
+                queryExecutor, getStatementImpl(), context.getRuntimeId(), clock);
     }
 
     private CredentialOfferStoreStatements getStatementImpl() {
-        return statements != null ? statements : new PostgresDialectStatements(contextBuilderProvider.getStatements(), clock);
+        return statements != null ? statements : new PostgresDialectStatements(clock);
     }
 
 }

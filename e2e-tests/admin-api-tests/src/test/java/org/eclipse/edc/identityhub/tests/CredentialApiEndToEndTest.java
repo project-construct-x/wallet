@@ -9,14 +9,12 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
 package org.eclipse.edc.identityhub.tests;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.jwk.Curve;
@@ -37,6 +35,7 @@ import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VcStatus;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCredentialResource;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.issuerservice.IssuerService;
 import org.eclipse.edc.issuerservice.spi.holder.model.Holder;
 import org.eclipse.edc.issuerservice.spi.holder.store.HolderStore;
@@ -56,11 +55,15 @@ import org.hamcrest.Matchers;
 import org.jetbrains.annotations.NotNull;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Order;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.BeforeAllCallback;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 import java.util.List;
@@ -80,6 +83,7 @@ import static org.eclipse.edc.identityhub.tests.TestData.EXAMPLE_REVOCATION_CRED
 import static org.eclipse.edc.identityhub.tests.TestData.ISSUER_RUNTIME_NAME;
 import static org.eclipse.edc.identityhub.tests.TestData.exampleRevocationCredential;
 import static org.eclipse.edc.identityhub.tests.TestData.exampleRevocationCredentialWithStatusBitSet;
+import static org.eclipse.edc.identityhub.tests.fixtures.RawCredentials.rawCredential;
 import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.authorizeOauth2;
 import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.authorizeTokenBased;
 import static org.eclipse.edc.util.io.Ports.getFreePort;
@@ -95,11 +99,11 @@ public class CredentialApiEndToEndTest {
     public static final int STATUS_LIST_INDEX = 94567;
     public static final String USER = "user";
     protected static final DidResolverRegistry DID_RESOLVER_REGISTRY = mock();
-    private static final String STATUS_LIST_CREDENTIAL_ID = UUID.randomUUID().toString();
-    private static final String STATUS_LIST_CREDENTIAL_URL = "https://example.com/credentials/status/" + STATUS_LIST_CREDENTIAL_ID;
-    private final ObjectMapper objectMapper = new JacksonTypeManager().getMapper()
+    private static final String STATUS_LIST_CREDENTIAL_URL = "https://example.com/credentials/status/" + UUID.randomUUID();
+    private final ObjectMapper objectMapper = new JacksonTypeManager().getMapper().rebuild()
             .enable(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
-            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
+            .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .build();
 
     private @NotNull VerifiableCredentialResource createCredential(String credentialId) {
         return createCredential(credentialId, USER);
@@ -124,7 +128,7 @@ public class CredentialApiEndToEndTest {
                 .issuerId("issuer-id")
                 .holderId("holder-id")
                 .id(credentialId)
-                .credential(new VerifiableCredentialContainer("JWT_STRING", CredentialFormat.VC1_0_JWT, cred))
+                .credential(new VerifiableCredentialContainer(rawCredential(cred, CredentialFormat.VC1_0_JWT), CredentialFormat.VC1_0_JWT, cred))
                 .participantContextId(participantContextId)
                 .build();
     }
@@ -138,9 +142,9 @@ public class CredentialApiEndToEndTest {
                     .holderId("holder-id")
                     .id(UUID.randomUUID().toString())
                     .participantContextId(USER)
-                    .credential(new VerifiableCredentialContainer(credentialJwt, CredentialFormat.VC1_0_JWT, credential))
+                    .credential(new VerifiableCredentialContainer(credentialJwt, CredentialFormat.VC2_0_JOSE, credential))
                     .build();
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             throw new RuntimeException(e);
         }
     }
@@ -156,19 +160,19 @@ public class CredentialApiEndToEndTest {
 
         @AfterEach
         void teardown(CredentialStore credentialStore, IdentityHubParticipantContextService pcService, HolderStore holderStore) {
-            credentialStore.query(QuerySpec.max()).getContent()
-                    .forEach(vcr -> credentialStore.deleteById(vcr.getId()));
+            credentialStore.query(QuerySpec.none()).getContent()
+                    .forEach(vcr -> credentialStore.deleteById(vcr.getParticipantContextId(), vcr.getId()));
 
-            pcService.query(QuerySpec.max()).getContent()
+            pcService.query(QuerySpec.none()).getContent()
                     .forEach(pc -> pcService.deleteParticipantContext(pc.getParticipantContextId()).getContent());
 
-            holderStore.query(QuerySpec.max()).getContent()
-                    .forEach(holder -> holderStore.deleteById(holder.getHolderId()).getContent());
+            holderStore.query(QuerySpec.none()).getContent()
+                    .forEach(holder -> holderStore.deleteById(holder.getParticipantContextId(), holder.getHolderId()).getContent());
         }
 
         @Test
         void revoke_whenNotYetRevoked(IssuerService issuer, CredentialStore credentialStore) {
-            var statusListCredential = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_ID), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
+            var statusListCredential = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_URL), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
             // track the original bitstring
             var originalBitstring = statusListCredential.getVerifiableCredential().credential().getCredentialSubject().get(0).getClaim("", "encodedList");
             credentialStore.create(statusListCredential).orElseThrow(f -> new RuntimeException("Failed to create credential: " + f.getFailureDetail()));
@@ -178,20 +182,20 @@ public class CredentialApiEndToEndTest {
                     .baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
-                    .post("/v1beta/participants/%s/credentials/test-cred/revoke".formatted(USER))
+                    .post("/v1/participants/%s/credentials/test-cred/revoke".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204);
 
             // verify that the status list credential's bitstring has changed
-            var updatedBitstring = credentialStore.findById(statusListCredential.getId()).getContent()
+            var updatedBitstring = credentialStore.findById(statusListCredential.getParticipantContextId(), statusListCredential.getId()).getContent()
                     .getVerifiableCredential().credential().getCredentialSubject().get(0).getClaim("", "encodedList");
             assertThat(updatedBitstring).isNotEqualTo(originalBitstring);
         }
 
         @Test
         void revoke_whenAlreadyRevoked(IssuerService issuer, CredentialStore credentialStore) {
-            var statusListCredential = createRevocationCredential(exampleRevocationCredentialWithStatusBitSet(STATUS_LIST_CREDENTIAL_ID), EXAMPLE_REVOCATION_CREDENTIAL_JWT_WITH_STATUS_BIT_SET);
+            var statusListCredential = createRevocationCredential(exampleRevocationCredentialWithStatusBitSet(STATUS_LIST_CREDENTIAL_URL), EXAMPLE_REVOCATION_CREDENTIAL_JWT_WITH_STATUS_BIT_SET);
             // track the original bitstring
             var originalBitstring = statusListCredential.getVerifiableCredential().credential().getCredentialSubject().get(0).getClaim("", "encodedList");
             credentialStore.create(statusListCredential).orElseThrow(f -> new RuntimeException("Failed to create credential: " + f.getFailureDetail()));
@@ -201,13 +205,13 @@ public class CredentialApiEndToEndTest {
                     .baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
-                    .post("/v1beta/participants/%s/credentials/test-cred/revoke".formatted(USER))
+                    .post("/v1/participants/%s/credentials/test-cred/revoke".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204);
 
             // verify that the status list credential's bitstring has NOT changed
-            var updatedBitstring = credentialStore.findById(statusListCredential.getId()).getContent()
+            var updatedBitstring = credentialStore.findById(statusListCredential.getParticipantContextId(), statusListCredential.getId()).getContent()
                     .getVerifiableCredential().credential().getCredentialSubject().get(0).getClaim("", "encodedList");
             assertThat(updatedBitstring).isEqualTo(originalBitstring);
         }
@@ -218,7 +222,7 @@ public class CredentialApiEndToEndTest {
                     .baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
-                    .post("/v1beta/participants/%s/credentials/test-cred/revoke".formatted(USER))
+                    .post("/v1/participants/%s/credentials/test-cred/revoke".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(404)
@@ -231,7 +235,7 @@ public class CredentialApiEndToEndTest {
             var token = issuer.createParticipant("anotherUser").apiKey();
 
             // create revocation credential
-            var res = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_ID), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
+            var res = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_URL), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
 
             credentialStore.create(res).orElseThrow(f -> new RuntimeException("Failed to create credential: " + f.getFailureDetail()));
 
@@ -241,7 +245,7 @@ public class CredentialApiEndToEndTest {
                     .baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser("anotherUser", issuer))
-                    .post("/v1beta/participants/%s/credentials/test-cred/revoke".formatted(USER))
+                    .post("/v1/participants/%s/credentials/test-cred/revoke".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
@@ -257,7 +261,7 @@ public class CredentialApiEndToEndTest {
                     .baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
-                    .post("/v1beta/participants/%s/credentials/test-cred/revoke".formatted(USER))
+                    .post("/v1/participants/%s/credentials/test-cred/revoke".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(404)
@@ -268,7 +272,7 @@ public class CredentialApiEndToEndTest {
         void revoke_whenWrongStatusListType(IssuerService issuer, CredentialStore credentialStore) {
 
             // create a statuslist credential which has the "revocation" bit set
-            var res = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_ID), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
+            var res = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_URL), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
 
             // track the original bitstring
             credentialStore.create(res).orElseThrow(f -> new RuntimeException("Failed to create credential: " + f.getFailureDetail()));
@@ -288,7 +292,7 @@ public class CredentialApiEndToEndTest {
                     .baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
-                    .post("/v1beta/participants/%s/credentials/test-cred/revoke".formatted(USER))
+                    .post("/v1/participants/%s/credentials/test-cred/revoke".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(400)
@@ -309,7 +313,7 @@ public class CredentialApiEndToEndTest {
                     .body(QuerySpec.Builder.newInstance()
                             .filter(new Criterion("issuerId", "=", "issuer-id"))
                             .build())
-                    .post("/v1beta/participants/%s/credentials/query".formatted(USER))
+                    .post("/v1/participants/%s/credentials/query".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -337,7 +341,7 @@ public class CredentialApiEndToEndTest {
                             .filter(new Criterion("holderId", "=", participantContextId))
                             .filter(new Criterion("verifiableCredential.credential.type", "contains", type))
                             .build())
-                    .post("/v1beta/participants/%s/credentials/query".formatted(USER))
+                    .post("/v1/participants/%s/credentials/query".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -358,7 +362,7 @@ public class CredentialApiEndToEndTest {
                     .body(QuerySpec.Builder.newInstance()
                             .filter(new Criterion("issuerId", "=", "issuer-id"))
                             .build())
-                    .post("/v1beta/participants/%s/credentials/query".formatted(USER))
+                    .post("/v1/participants/%s/credentials/query".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -370,7 +374,7 @@ public class CredentialApiEndToEndTest {
         void checkStatus(IssuerService issuer, CredentialStore credentialStore) {
 
             // create revocation credential
-            var res = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_ID), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
+            var res = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_URL), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
 
             credentialStore.create(res).orElseThrow(f -> new RuntimeException("Failed to create credential: " + f.getFailureDetail()));
 
@@ -379,7 +383,7 @@ public class CredentialApiEndToEndTest {
             issuer.getAdminEndpoint()
                     .baseRequest()
                     .header(authorizeUser(USER, issuer))
-                    .get("/v1beta/participants/%s/credentials/test-cred/status".formatted(USER))
+                    .get("/v1/participants/%s/credentials/test-cred/status".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -391,7 +395,7 @@ public class CredentialApiEndToEndTest {
             issuer.createParticipant(USER);
 
             // create revocation credential
-            var res = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_ID), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
+            var res = createRevocationCredential(exampleRevocationCredential(STATUS_LIST_CREDENTIAL_URL), EXAMPLE_REVOCATION_CREDENTIAL_JWT);
 
             credentialStore.create(res).orElseThrow(f -> new RuntimeException("Failed to create credential: " + f.getFailureDetail()));
 
@@ -400,19 +404,20 @@ public class CredentialApiEndToEndTest {
             issuer.getAdminEndpoint()
                     .baseRequest()
                     .header(authorizeUser("anotherUser", issuer))
-                    .get("/v1beta/participants/%s/credentials/test-cred/status".formatted(USER))
+                    .get("/v1/participants/%s/credentials/test-cred/status".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
         }
 
         @Test
+        @DisplayName("IS-OFF-01: the issuer POSTs a well-formed CredentialOfferMessage to the holder's offers endpoint")
         void sendCredentialOffer(IssuerService issuer, HolderStore holderStore, CredentialDefinitionStore definitionStore) {
             issuer.createParticipant(USER);
             definitionStore.create(CredentialDefinition.Builder.newInstance()
                             .id("test-credential-id")
                             .credentialType("TestCredential")
-                            .formatFrom(CredentialFormat.VC1_0_JWT)
+                            .profile("vc11-sl2021/jwt")
                             .jsonSchemaUrl("https://example.com/schemas/test-credential.json")
                             .participantContextId(USER)
                             .build())
@@ -447,7 +452,7 @@ public class CredentialApiEndToEndTest {
                         .contentType(JSON)
                         .header(authorizeUser(USER, issuer))
                         .body(getOfferRequestBody())
-                        .post("/v1beta/participants/%s/credentials/offer".formatted(USER))
+                        .post("/v1/participants/%s/credentials/offer".formatted(USER))
                         .then()
                         .log().ifValidationFails()
                         .statusCode(204);
@@ -492,7 +497,7 @@ public class CredentialApiEndToEndTest {
                         .contentType(JSON)
                         .header(authorizeUser(USER, issuer))
                         .body(getOfferRequestBody())
-                        .post("/v1beta/participants/%s/credentials/offer".formatted(USER))
+                        .post("/v1/participants/%s/credentials/offer".formatted(USER))
                         .then()
                         .log().ifValidationFails()
                         .statusCode(400);
@@ -518,7 +523,7 @@ public class CredentialApiEndToEndTest {
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
                     .body(getOfferRequestBody())
-                    .post("/v1beta/participants/%s/credentials/offer".formatted(USER))
+                    .post("/v1/participants/%s/credentials/offer".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(400);
@@ -533,7 +538,7 @@ public class CredentialApiEndToEndTest {
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
                     .body(getOfferRequestBody())
-                    .post("/v1beta/participants/%s/credentials/offer".formatted(USER))
+                    .post("/v1/participants/%s/credentials/offer".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(404)
@@ -555,7 +560,7 @@ public class CredentialApiEndToEndTest {
                     .contentType(JSON)
                     .header(authorizeUser("another-issuer", issuer))
                     .body(getOfferRequestBody())
-                    .post("/v1beta/participants/%s/credentials/offer".formatted(USER))
+                    .post("/v1/participants/%s/credentials/offer".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
@@ -576,7 +581,7 @@ public class CredentialApiEndToEndTest {
                     .contentType(JSON)
                     .header(authorizeUser("anotherIssuer", issuer))
                     .body(getOfferRequestBody())
-                    .post("/v1beta/participants/%s/credentials/offer".formatted(USER))
+                    .post("/v1/participants/%s/credentials/offer".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(404);
@@ -621,17 +626,16 @@ public class CredentialApiEndToEndTest {
     @PostgresqlIntegrationTest
     class Postgres extends Tests {
 
+        static final String ISSUER = "issuer";
+
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String ISSUER = "issuer";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(ISSUER);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension ISSUER_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -653,8 +657,8 @@ public class CredentialApiEndToEndTest {
     @Nested
     @EndToEndTest
     class InMemoryOauth2 extends Tests {
-        private static final String ISSUER = "issuer";
 
+        static final String ISSUER = "issuer";
         @Order(0)
         @RegisterExtension
         static final OauthServerEndToEndExtension OAUTH_2_EXTENSION = OauthServerEndToEndExtension.Builder.newInstance()
@@ -683,11 +687,8 @@ public class CredentialApiEndToEndTest {
     @Nested
     @PostgresqlIntegrationTest
     class PostgresOauth2 extends Tests {
-        @Order(0)
-        @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String ISSUER = "issuer";
 
+        static final String ISSUER = "issuer";
         @Order(0)
         @RegisterExtension
         static final OauthServerEndToEndExtension OAUTH_2_EXTENSION = OauthServerEndToEndExtension.Builder.newInstance()
@@ -695,6 +696,9 @@ public class CredentialApiEndToEndTest {
                 .signingKeyId("signing-key-id")
                 .build();
 
+        @Order(0)
+        @RegisterExtension
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @RegisterExtension
         static final RuntimeExtension ISSUER_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
                 .name(ISSUER_RUNTIME_NAME)
@@ -706,12 +710,12 @@ public class CredentialApiEndToEndTest {
                 .paramProvider(IssuerService.class, IssuerService::forContext)
                 .build()
                 .registerServiceMock(DidResolverRegistry.class, DID_RESOLVER_REGISTRY);
-
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(ISSUER);
         };
+
 
         @Override
         protected Header authorizeUser(String participantContextId, IssuerService issuerService) {

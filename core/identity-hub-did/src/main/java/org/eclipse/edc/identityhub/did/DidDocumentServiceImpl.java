@@ -20,6 +20,7 @@ import io.opentelemetry.instrumentation.annotations.WithSpan;
 import org.eclipse.edc.iam.did.spi.document.DidDocument;
 import org.eclipse.edc.iam.did.spi.document.Service;
 import org.eclipse.edc.iam.did.spi.document.VerificationMethod;
+import org.eclipse.edc.identityhub.keypairs.PublicKeyJwk;
 import org.eclipse.edc.identityhub.spi.did.DidDocumentPublisherRegistry;
 import org.eclipse.edc.identityhub.spi.did.DidDocumentService;
 import org.eclipse.edc.identityhub.spi.did.model.DidResource;
@@ -28,6 +29,7 @@ import org.eclipse.edc.identityhub.spi.did.store.DidResourceStore;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairActivated;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairRevoked;
 import org.eclipse.edc.identityhub.spi.participantcontext.events.ParticipantContextUpdated;
+import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyPairUsage;
 import org.eclipse.edc.keys.spi.KeyParserRegistry;
 import org.eclipse.edc.participantcontext.spi.store.ParticipantContextStore;
 import org.eclipse.edc.participantcontext.spi.types.ParticipantContext;
@@ -37,7 +39,9 @@ import org.eclipse.edc.spi.event.Event;
 import org.eclipse.edc.spi.event.EventEnvelope;
 import org.eclipse.edc.spi.event.EventSubscriber;
 import org.eclipse.edc.spi.monitor.Monitor;
+import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
+import org.eclipse.edc.spi.query.SortOrder;
 import org.eclipse.edc.spi.result.AbstractResult;
 import org.eclipse.edc.spi.result.Result;
 import org.eclipse.edc.spi.result.ServiceResult;
@@ -45,11 +49,13 @@ import org.eclipse.edc.spi.result.StoreResult;
 import org.eclipse.edc.spi.telemetry.Telemetry;
 import org.eclipse.edc.spi.telemetry.TraceCarrier;
 import org.eclipse.edc.transaction.spi.TransactionContext;
+import org.jetbrains.annotations.Nullable;
 
 import java.security.KeyPair;
 import java.security.PublicKey;
 import java.text.ParseException;
 import java.util.Collection;
+import java.util.List;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -60,6 +66,10 @@ import static org.eclipse.edc.spi.result.ServiceResult.success;
 /**
  * This is an aggregate service to manage CRUD operations of {@link DidDocument}s as well as handle their
  * publishing and un-publishing. All methods are executed transactionally.
+ * <p>
+ * Every change of a DID document reads the {@link DidResource}, changes it and writes it back as a whole. The resource is
+ * therefore locked until the transaction completes, so that concurrent changes, e.g. on several runtimes, can not
+ * overwrite each other.
  */
 public class DidDocumentServiceImpl implements DidDocumentService, EventSubscriber {
 
@@ -70,6 +80,7 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
     private final Monitor monitor;
     private final KeyParserRegistry keyParserRegistry;
     private final Telemetry telemetry;
+    private final ServiceEndpointValidator serviceEndpointValidator = new ServiceEndpointValidator();
 
     public DidDocumentServiceImpl(TransactionContext transactionContext, DidResourceStore didResourceStore, DidDocumentPublisherRegistry registry,
                                   ParticipantContextStore participantContextStore, Monitor monitor, KeyParserRegistry keyParserRegistry, Telemetry telemetry) {
@@ -85,6 +96,10 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
     @Override
     @WithSpan(value = "did-document.store", kind = SpanKind.INTERNAL)
     public ServiceResult<Void> store(DidDocument document, String participantContextId) {
+        var services = serviceEndpointValidator.validate(document.getService());
+        if (services.failed()) {
+            return ServiceResult.badRequest(services.getFailureDetail());
+        }
         return transactionContext.execute(() -> {
             var res = DidResource.Builder.newInstance()
                     .document(document)
@@ -102,7 +117,7 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
     @Override
     public ServiceResult<Void> deleteById(String did) {
         return transactionContext.execute(() -> {
-            var existing = didResourceStore.findById(did);
+            var existing = findByIdForUpdate(did);
             if (existing == null) {
                 return ServiceResult.notFound(notFoundMessage(did));
             }
@@ -119,7 +134,7 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
     @Override
     public ServiceResult<Void> publish(String did) {
         return transactionContext.execute(() -> {
-            var existingResource = didResourceStore.findById(did);
+            var existingResource = findByIdForUpdate(did);
             if (existingResource == null) {
                 return ServiceResult.notFound(notFoundMessage(did));
             }
@@ -148,7 +163,7 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
     @Override
     public ServiceResult<Void> unpublish(String did) {
         return transactionContext.execute(() -> {
-            var existingResource = didResourceStore.findById(did);
+            var existingResource = findByIdForUpdate(did);
             if (existingResource == null) {
                 return ServiceResult.notFound(notFoundMessage(did));
             }
@@ -196,8 +211,12 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
 
     @Override
     public ServiceResult<Void> addService(String did, Service service) {
+        var valid = serviceEndpointValidator.validate(service);
+        if (valid.failed()) {
+            return ServiceResult.badRequest(valid.getFailureDetail());
+        }
         return transactionContext.execute(() -> {
-            var didResource = didResourceStore.findById(did);
+            var didResource = findByIdForUpdate(did);
             if (didResource == null) {
                 return ServiceResult.notFound("DID '%s' not found.".formatted(did));
             }
@@ -216,27 +235,33 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
 
     @Override
     public ServiceResult<Void> replaceService(String did, Service service) {
+        var valid = serviceEndpointValidator.validate(service);
+        if (valid.failed()) {
+            return ServiceResult.badRequest(valid.getFailureDetail());
+        }
         return transactionContext.execute(() -> {
-            var didResource = didResourceStore.findById(did);
+            var didResource = findByIdForUpdate(did);
             if (didResource == null) {
                 return ServiceResult.notFound("DID '%s' not found.".formatted(did));
             }
+
             var services = didResource.getDocument().getService();
-            if (services.stream().noneMatch(s -> s.getId().equals(service.getId()))) {
+            var toBeReplaced = services.stream().filter(s -> s.getId().equals(service.getId())).findAny();
+            if (toBeReplaced.isEmpty()) {
                 return ServiceResult.badRequest("DID '%s' does not contain a service endpoint with ID '%s'.".formatted(did, service.getId()));
             }
+
+            services.remove(toBeReplaced.get());
             services.add(service);
-            var updateResult = didResourceStore.update(didResource);
-            return updateResult.succeeded() ?
-                    success() :
-                    ServiceResult.fromFailure(updateResult);
+
+            return didResourceStore.update(didResource).flatMap(ServiceResult::from);
         });
     }
 
     @Override
     public ServiceResult<Void> removeService(String did, String serviceId) {
         return transactionContext.execute(() -> {
-            var didResource = didResourceStore.findById(did);
+            var didResource = findByIdForUpdate(did);
             if (didResource == null) {
                 return ServiceResult.notFound("DID '%s' not found.".formatted(did));
             }
@@ -282,7 +307,7 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
     @WithSpan(value = "did-document.keypair-activated", kind = SpanKind.INTERNAL)
     private void keyPairActivated(KeyPairActivated event) {
         transactionContext.execute(() -> {
-            var didResources = findByParticipantContextId(event.getParticipantContextId());
+            var didResources = findByParticipantContextIdForUpdate(event.getParticipantContextId());
             if (didResources.isEmpty()) {
                 monitor.warning("No DidResources were found for participant '%s'. No updated will be performed.".formatted(event.getParticipantContextId()));
             }
@@ -290,27 +315,46 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
             // add the public key as verification method to all did resources
             var serialized = event.getPublicKeySerialized();
             
-            // only convert if not already in JWK format
+            // only convert if not already in JWK format. The DID document is public, so only the public part of the key is
+            // published, also for key pairs that were stored with private key material
             var jwkResult = tryParseJwk(serialized)
                     .onFailure(f -> monitor.debug("Serialized key is not JWK (message: %s), attempting to convert".formatted(f.getFailureDetail())))
                     .recover(f -> keyParserRegistry.parse(serialized)
-                            .map(pk -> CryptoConverter.createJwk(new KeyPair((PublicKey) pk, null))));
+                            .map(pk -> CryptoConverter.createJwk(new KeyPair((PublicKey) pk, null))))
+                    .compose(PublicKeyJwk::publicPart);
 
             if (jwkResult.failed()) {
                 monitor.warning("Error adding KeyPair '%s' to DID Document of participant '%s': %s".formatted(event.getKeyPairResource().getId(), event.getParticipantContextId(), jwkResult.getFailureDetail()));
                 return;
             }
 
+            // a participant context that is not active (yet) must not publish its DID documents. A participant context
+            // that is created as active adds its key pairs first, and publishes its DID documents once it is activated.
+            var isActive = participantContextStore.findById(event.getParticipantContextId())
+                    .map(pc -> pc.getStateAsEnum() == ParticipantContextState.ACTIVATED)
+                    .orElse(f -> false);
+
             var errors = didResources.stream()
                     .map(dd -> {
+                        // verifiers reject a DID document whose verification methods do not have unique IDs, which would
+                        // make all of the participant's keys unusable. A key pair that is activated (again) under an ID
+                        // that is already present therefore replaces the verification method, instead of adding a second one.
+                        // Adding a key pair with the same ID twice will effectively silently revoke the first one!
+                        dd.getDocument().getVerificationMethod().removeIf(vm -> event.getKeyId().equals(vm.getId()));
                         dd.getDocument().getVerificationMethod().add(VerificationMethod.Builder.newInstance()
                                 .id(event.getKeyId())
                                 .publicKeyJwk(jwkResult.getContent().toJSONObject())
                                 .controller(dd.getDocument().getId())
                                 .type(event.getKeyType())
                                 .build());
+                        // the key is declared only for the verification relationships of its usages, so that e.g. a
+                        // token signing key cannot be used to sign credentials. A re-activated key pair may have
+                        // different usages, so relationships of earlier activations are removed first.
+                        removeVerificationRelationships(dd.getDocument(), event.getKeyId());
+                        event.getKeyPairResource().getUsage()
+                                .forEach(usage -> verificationRelationship(dd.getDocument(), usage).add(event.getKeyId()));
                         return ServiceResult.from(didResourceStore.update(dd))
-                                .compose(v -> publish(dd.getDid()));
+                                .compose(v -> isActive ? publish(dd.getDid()) : success());
                     })
                     .filter(ServiceResult::failed)
                     .map(AbstractResult::getFailureDetail)
@@ -320,6 +364,28 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
                 monitor.warning("Updating DID documents after activating a KeyPair failed: %s".formatted(errors));
             }
         });
+    }
+
+    /**
+     * Returns the verification relationship of the DID document that declares keys for the given usage:
+     * <ul>
+     *     <li>credentials are verified with the issuer's {@code assertionMethod} keys (VC Data Model, Controlled Identifiers)</li>
+     *     <li>a verifier only accepts a VP whose signing key is declared for {@code authentication} (DCP §5.4.3)</li>
+     *     <li>the signing key of a self-issued ID token MUST have the {@code capabilityInvocation} relationship (DCP §4.3.3)</li>
+     * </ul>
+     */
+    private List<String> verificationRelationship(DidDocument document, KeyPairUsage usage) {
+        return switch (usage) {
+            case CREDENTIAL_SIGNING -> document.getAssertionMethod();
+            case PRESENTATION_SIGNING -> document.getAuthentication();
+            case TOKEN_SIGNING -> document.getCapabilityInvocation();
+        };
+    }
+
+    private void removeVerificationRelationships(DidDocument document, String keyId) {
+        document.getAssertionMethod().removeIf(keyId::equals);
+        document.getAuthentication().removeIf(keyId::equals);
+        document.getCapabilityInvocation().removeIf(keyId::equals);
     }
 
     private Result<JWK> tryParseJwk(String serialized) {
@@ -332,19 +398,25 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
 
     @WithSpan(value = "did-document.keypair-revoked", kind = SpanKind.INTERNAL)
     private void keypairRevoked(KeyPairRevoked event) {
-        var didResources = findByParticipantContextId(event.getParticipantContextId());
-        var keyId = event.getKeyId();
+        transactionContext.execute(() -> {
+            var didResources = findByParticipantContextIdForUpdate(event.getParticipantContextId());
+            var keyId = event.getKeyId();
 
-        var errors = didResources.stream()
-                .peek(didResource -> didResource.getDocument().getVerificationMethod().removeIf(vm -> vm.getId().equals(keyId)))
-                .map(didResourceStore::update)
-                .filter(StoreResult::failed)
-                .map(AbstractResult::getFailureDetail)
-                .collect(Collectors.joining(","));
+            var errors = didResources.stream()
+                    .peek(didResource -> {
+                        didResource.getDocument().getVerificationMethod().removeIf(vm -> vm.getId().equals(keyId));
+                        // a revoked key must no longer be offered for any verification relationship either
+                        removeVerificationRelationships(didResource.getDocument(), keyId);
+                    })
+                    .map(didResourceStore::update)
+                    .filter(StoreResult::failed)
+                    .map(AbstractResult::getFailureDetail)
+                    .collect(Collectors.joining(","));
 
-        if (!errors.isEmpty()) {
-            monitor.warning("Updating DID documents after revoking a KeyPair failed: %s".formatted(errors));
-        }
+            if (!errors.isEmpty()) {
+                monitor.warning("Updating DID documents after revoking a KeyPair failed: %s".formatted(errors));
+            }
+        });
     }
 
     @WithSpan(value = "did-document.updated", kind = SpanKind.INTERNAL)
@@ -367,8 +439,36 @@ public class DidDocumentServiceImpl implements DidDocumentService, EventSubscrib
         }
     }
 
+    /**
+     * Finds the {@link DidResource} and locks it until the surrounding transaction completes.
+     */
+    private @Nullable DidResource findByIdForUpdate(String did) {
+        var query = QuerySpec.Builder.newInstance()
+                .filter(new Criterion("did", "=", did))
+                .build();
+        return didResourceStore.queryForUpdate(query).stream().findFirst().orElse(null);
+    }
+
+    /**
+     * Finds the {@link DidResource}s of the participant and locks them until the surrounding transaction completes.
+     */
+    private Collection<DidResource> findByParticipantContextIdForUpdate(String participantContextId) {
+        return didResourceStore.queryForUpdate(byParticipantContextId(participantContextId));
+    }
+
     private Collection<DidResource> findByParticipantContextId(String participantContextId) {
-        return didResourceStore.query(queryByParticipantContextId(participantContextId).build());
+        return didResourceStore.query(byParticipantContextId(participantContextId));
+    }
+
+    /**
+     * Sorts the {@link DidResource}s by DID, so that all transactions that change several of them lock them in the same
+     * order, and can not deadlock.
+     */
+    private QuerySpec byParticipantContextId(String participantContextId) {
+        return queryByParticipantContextId(participantContextId)
+                .sortField("did")
+                .sortOrder(SortOrder.ASC)
+                .build();
     }
 
 }

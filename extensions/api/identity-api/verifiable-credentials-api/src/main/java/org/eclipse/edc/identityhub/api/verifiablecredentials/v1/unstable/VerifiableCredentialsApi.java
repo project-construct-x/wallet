@@ -35,9 +35,15 @@ import org.eclipse.edc.web.spi.ApiErrorDetail;
 import java.util.Collection;
 import java.util.Map;
 
+/**
+ * Identity API of IdentityHub for the verifiable credentials of a participant context, for requesting credentials from
+ * an issuer and for defining scope discriminator mappings.
+ */
 @OpenAPIDefinition(info = @Info(description = "This is the Identity API for manipulating VerifiableCredentials", title = "VerifiableCredentials Identity API", version = "1"))
 @Tag(name = "Verifiable Credentials")
 public interface VerifiableCredentialsApi {
+
+    String PARTICIPANT_CONTEXT_ID_MISMATCH = "participantContextId in the request body must match the participantContextId in the path";
 
 
     @Operation(description = "Finds a VerifiableCredential by ID.",
@@ -55,7 +61,7 @@ public interface VerifiableCredentialsApi {
     )
     VerifiableCredentialResource getCredential(String participantContextId, String id, SecurityContext securityContext);
 
-    @Operation(description = "Adds a new VerifiableCredential into the system.",
+    @Operation(description = "Adds a new VerifiableCredential into the system. The participantContextId in the request body must match the one in the path.",
             operationId = "addCredential",
             requestBody = @RequestBody(content = @Content(schema = @Schema(implementation = VerifiableCredentialManifest.class))),
             responses = {
@@ -70,7 +76,7 @@ public interface VerifiableCredentialsApi {
     )
     void addCredential(String participantContextId, VerifiableCredentialManifest manifest, SecurityContext securityContext);
 
-    @Operation(description = "Update an existing VerifiableCredential.",
+    @Operation(description = "Update an existing VerifiableCredential. The participantContextId in the request body must match the one in the path.",
             operationId = "updateCredential",
             requestBody = @RequestBody(content = @Content(schema = @Schema(implementation = VerifiableCredentialManifest.class))),
             responses = {
@@ -120,12 +126,10 @@ public interface VerifiableCredentialsApi {
             operationId = "requestCredential",
             requestBody = @RequestBody(content = @Content(schema = @Schema(implementation = CredentialRequestDto.class))),
             responses = {
-                    @ApiResponse(responseCode = "201", description = "The request was processed and sent to the issuer. The issuer-created ID (\"issuerPid\") is returned in the response."),
-                    @ApiResponse(responseCode = "400", description = "Request body was malformed, or the request could not be processed",
+                    @ApiResponse(responseCode = "201", description = "The request was processed and sent to the issuer. Its URL, which ends with the \"holderPid\" that IdentityHub assigned to it, is returned in the Location header."),
+                    @ApiResponse(responseCode = "400", description = "Request body was malformed, e.g. it contained a \"holderPid\", or the request could not be processed",
                             content = @Content(array = @ArraySchema(schema = @Schema(implementation = ApiErrorDetail.class)), mediaType = "application/json")),
                     @ApiResponse(responseCode = "403", description = "The request could not be completed, because either the authentication was missing or was not valid.",
-                            content = @Content(array = @ArraySchema(schema = @Schema(implementation = ApiErrorDetail.class)), mediaType = "application/json")),
-                    @ApiResponse(responseCode = "409", description = "Could not create a credential request, because a credential request with that ID already exists",
                             content = @Content(array = @ArraySchema(schema = @Schema(implementation = ApiErrorDetail.class)), mediaType = "application/json"))
             }
     )
@@ -146,12 +150,15 @@ public interface VerifiableCredentialsApi {
     )
     HolderCredentialRequestDto getCredentialRequest(String participantContextId, String holderPid, SecurityContext securityContext);
 
-    @Operation(description = "Define a scope discriminator mapping (=short-hand) for the fully-qualified credential type",
+    @Operation(description = "Define a scope discriminator mapping (=short-hand) for the fully-qualified credential type. " +
+            "The mapping only applies to presentation queries of this participant context and takes precedence over mappings defined in the runtime configuration.",
             operationId = "addDiscriminatorMapping",
             requestBody = @RequestBody(description = "Mapping between alias (short-hand) and discriminator (fully-qualified credential type)", required = true),
             responses = {
                     @ApiResponse(responseCode = "204", description = "Discriminator mapping added successfully"),
                     @ApiResponse(responseCode = "400", description = "Request body was malformed, or the request could not be processed",
+                            content = @Content(array = @ArraySchema(schema = @Schema(implementation = ApiErrorDetail.class)), mediaType = "application/json")),
+                    @ApiResponse(responseCode = "403", description = "The request could not be completed, because either the authentication was missing or was not valid.",
                             content = @Content(array = @ArraySchema(schema = @Schema(implementation = ApiErrorDetail.class)), mediaType = "application/json")),
             })
     void addDiscriminatorMapping(String participantContextId, Map<String, String> mappings, SecurityContext securityContext);

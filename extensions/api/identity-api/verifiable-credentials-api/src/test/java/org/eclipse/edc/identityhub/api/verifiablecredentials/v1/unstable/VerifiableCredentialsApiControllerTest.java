@@ -33,6 +33,8 @@ import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCre
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCredentialResource;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
 import org.eclipse.edc.junit.annotations.ApiTest;
+import org.eclipse.edc.spi.query.Criterion;
+import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.result.Result;
 import org.eclipse.edc.spi.result.ServiceResult;
 import org.eclipse.edc.spi.result.StoreResult;
@@ -42,14 +44,17 @@ import org.eclipse.edc.validator.spi.Violation;
 import org.eclipse.edc.web.jersey.testfixtures.RestControllerTestBase;
 import org.hamcrest.Matchers;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 import static io.restassured.RestAssured.given;
 import static io.restassured.http.ContentType.JSON;
@@ -57,6 +62,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.eclipse.edc.spi.result.Result.failure;
 import static org.eclipse.edc.spi.result.ServiceResult.unauthorized;
 import static org.eclipse.edc.spi.result.StoreResult.alreadyExists;
+import static org.eclipse.edc.spi.result.StoreResult.generalError;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -66,6 +72,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -123,7 +130,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
     private RequestSpecification baseRequest() {
         return given()
                 .contentType("application/json")
-                .baseUri("http://localhost:" + port + Versions.UNSTABLE + "/participants/" + PARTICIPANT_ID + "/credentials")
+                .baseUri("http://localhost:" + port + Versions.STABLE + "/participants/" + PARTICIPANT_ID + "/credentials")
                 .when();
     }
 
@@ -173,6 +180,26 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
+        }
+
+        @Test
+        void participantContextIdMismatch_returns400() {
+            var manifest = VerifiableCredentialManifest.Builder.newInstance()
+                    .id(UUID.randomUUID().toString())
+                    .participantContextId("another-participant")
+                    .verifiableCredentialContainer(new VerifiableCredentialContainer("rawVc", CredentialFormat.VC1_0_LD, createCredential("type")))
+                    .build();
+            when(validator.validate(any())).thenReturn(ValidationResult.success());
+
+            baseRequest()
+                    .contentType(JSON)
+                    .body(manifest)
+                    .post()
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
+
+            verifyNoInteractions(typeTransformerRegistry, credentialStore);
         }
 
         @Test
@@ -253,6 +280,26 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
+        }
+
+        @Test
+        void participantContextIdMismatch_returns400() {
+            var manifest = VerifiableCredentialManifest.Builder.newInstance()
+                    .id(UUID.randomUUID().toString())
+                    .participantContextId("another-participant")
+                    .verifiableCredentialContainer(new VerifiableCredentialContainer("rawVc", CredentialFormat.VC1_0_LD, createCredential("type")))
+                    .build();
+            when(validator.validate(any())).thenReturn(ValidationResult.success());
+
+            baseRequest()
+                    .contentType(JSON)
+                    .body(manifest)
+                    .put()
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
+
+            verifyNoInteractions(typeTransformerRegistry, credentialStore);
         }
 
         @Test
@@ -362,6 +409,55 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
             verify(credentialStore).query(any());
             verifyNoMoreInteractions(credentialStore);
         }
+
+        @Test
+        void queriesOnlyCredentialsOfParticipant() {
+            when(credentialStore.query(any())).thenReturn(StoreResult.success(List.of()));
+
+            baseRequest()
+                    .get("?type=test-type")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(200);
+
+            var captor = ArgumentCaptor.forClass(QuerySpec.class);
+            verify(credentialStore).query(captor.capture());
+            assertThat(captor.getValue().getFilterExpression()).containsExactlyInAnyOrder(
+                    new Criterion("participantContextId", "=", PARTICIPANT_ID),
+                    new Criterion("verifiableCredential.credential.type", "contains", "test-type"));
+        }
+
+        @Test
+        void moreThanOnePage_returnsAllCredentials() {
+            var firstPage = IntStream.range(0, 100).mapToObj(i -> createCredentialResource("test-type").id("id-%03d".formatted(i)).build()).toList();
+            var lastCredential = createCredentialResource("test-type").id("id-100").build();
+            when(credentialStore.query(any()))
+                    .thenReturn(StoreResult.success(firstPage))
+                    .thenReturn(StoreResult.success(List.of(lastCredential)));
+
+            var result = baseRequest()
+                    .get("?type=test-type")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(200)
+                    .extract().body().as(VerifiableCredentialResource[].class);
+
+            assertThat(result).hasSize(101);
+            var captor = ArgumentCaptor.forClass(QuerySpec.class);
+            verify(credentialStore, times(2)).query(captor.capture());
+            assertThat(captor.getAllValues().get(1).getFilterExpression()).contains(new Criterion("id", ">", "id-099"));
+        }
+
+        @Test
+        void storeFails_returns400() {
+            when(credentialStore.query(any())).thenReturn(generalError("test-error"));
+
+            baseRequest()
+                    .get("?type=test-type")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
+        }
     }
 
     @Nested
@@ -369,7 +465,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
 
         @Test
         void success() {
-            when(credentialStore.deleteById(CREDENTIAL_ID)).thenReturn(StoreResult.success());
+            when(credentialStore.deleteById(PARTICIPANT_ID, CREDENTIAL_ID)).thenReturn(StoreResult.success());
 
             baseRequest()
                     .delete("/%s".formatted(CREDENTIAL_ID))
@@ -377,7 +473,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
                     .log().ifValidationFails()
                     .statusCode(204);
 
-            verify(credentialStore).deleteById(eq(CREDENTIAL_ID));
+            verify(credentialStore).deleteById(eq(PARTICIPANT_ID), eq(CREDENTIAL_ID));
             verifyNoMoreInteractions(credentialStore);
         }
 
@@ -396,7 +492,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
 
         @Test
         void idDoesNotExist_returns404() {
-            when(credentialStore.deleteById(CREDENTIAL_ID)).thenReturn(StoreResult.notFound("test-message"));
+            when(credentialStore.deleteById(PARTICIPANT_ID, CREDENTIAL_ID)).thenReturn(StoreResult.notFound("test-message"));
 
             baseRequest()
                     .delete("/%s".formatted(CREDENTIAL_ID))
@@ -404,7 +500,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
                     .log().ifValidationFails()
                     .statusCode(404);
 
-            verify(credentialStore).deleteById(eq(CREDENTIAL_ID));
+            verify(credentialStore).deleteById(eq(PARTICIPANT_ID), eq(CREDENTIAL_ID));
             verifyNoMoreInteractions(credentialStore);
         }
     }
@@ -415,7 +511,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
         @Test
         void success() {
             var credential = createCredentialResource("VerifiableCredential").build();
-            when(credentialStore.query(any())).thenReturn(StoreResult.success(List.of(credential)));
+            when(credentialStore.findById(PARTICIPANT_ID, CREDENTIAL_ID)).thenReturn(StoreResult.success(credential));
 
             var result = baseRequest()
                     .get("/%s".formatted(CREDENTIAL_ID))
@@ -425,7 +521,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
                     .extract().body().as(VerifiableCredentialResource.class);
 
             assertThat(result).usingRecursiveComparison().ignoringFields("clock").isEqualTo(credential);
-            verify(credentialStore).query(any());
+            verify(credentialStore).findById(PARTICIPANT_ID, CREDENTIAL_ID);
             verifyNoMoreInteractions(credentialStore);
         }
 
@@ -444,7 +540,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
 
         @Test
         void idDoesNotExist_returns404() {
-            when(credentialStore.query(any())).thenReturn(StoreResult.success(List.of()));
+            when(credentialStore.findById(PARTICIPANT_ID, CREDENTIAL_ID)).thenReturn(StoreResult.notFound("test-message"));
 
             baseRequest()
                     .get("/%s".formatted(CREDENTIAL_ID))
@@ -452,7 +548,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
                     .log().ifValidationFails()
                     .statusCode(404);
 
-            verify(credentialStore).query(any());
+            verify(credentialStore).findById(PARTICIPANT_ID, CREDENTIAL_ID);
             verifyNoMoreInteractions(credentialStore);
         }
     }
@@ -462,7 +558,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
         @Test
         void success() {
             var id = UUID.randomUUID().toString();
-            var request = new CredentialRequestDto("did:web:issuer", UUID.randomUUID().toString(), List.of(
+            var request = new CredentialRequestDto("did:web:issuer", null, List.of(
                     new CredentialDescriptor(CredentialFormat.VC1_0_JWT, "FooCredential", UUID.randomUUID().toString())
             ));
             when(credentialRequestService.initiateRequest(anyString(), anyString(), anyString(), anyList())).thenReturn(ServiceResult.success(id));
@@ -477,8 +573,24 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
         }
 
         @Test
+        void whenHolderPidSupplied_returns400() {
+            var request = new CredentialRequestDto("did:web:issuer", "caller-chosen-pid", List.of(
+                    new CredentialDescriptor(CredentialFormat.VC1_0_JWT, "FooCredential", UUID.randomUUID().toString())
+            ));
+            baseRequest()
+                    .contentType(JSON)
+                    .body(request)
+                    .post("/request")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400)
+                    .body(containsString("holderPid"));
+            verifyNoInteractions(credentialRequestService);
+        }
+
+        @Test
         void whenConflict_returns409() {
-            var request = new CredentialRequestDto("did:web:issuer", UUID.randomUUID().toString(), List.of(
+            var request = new CredentialRequestDto("did:web:issuer", null, List.of(
                     new CredentialDescriptor(CredentialFormat.VC1_0_JWT, "FooCredential", UUID.randomUUID().toString())
             ));
             when(credentialRequestService.initiateRequest(anyString(), anyString(), anyString(), anyList())).thenReturn(ServiceResult.conflict("foo"));
@@ -494,7 +606,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
 
         @Test
         void whenDcpError_returns500() {
-            var request = new CredentialRequestDto("did:web:issuer", UUID.randomUUID().toString(), List.of(
+            var request = new CredentialRequestDto("did:web:issuer", null, List.of(
                     new CredentialDescriptor(CredentialFormat.VC1_0_JWT, "FooCredential", UUID.randomUUID().toString())
             ));
             when(credentialRequestService.initiateRequest(anyString(), anyString(), anyString(), anyList())).thenReturn(ServiceResult.unexpected("foo"));
@@ -509,7 +621,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
 
         @Test
         void whenNotAuthorized_returns403() {
-            var request = new CredentialRequestDto("did:web:issuer", UUID.randomUUID().toString(), List.of(
+            var request = new CredentialRequestDto("did:web:issuer", null, List.of(
                     new CredentialDescriptor(CredentialFormat.VC1_0_JWT, "FooCredential", UUID.randomUUID().toString())
             ));
             when(authorizationService.authorize(any(), anyString(), anyString(), any())).thenReturn(unauthorized("test-message"));
@@ -521,6 +633,64 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
                     .log().ifValidationFails()
                     .statusCode(403)
                     .body(containsString("test-message"));
+            verifyNoInteractions(credentialRequestService);
+        }
+
+        // A1.5: null issuerDid in the request DTO -> 400 with validation message (currently unvalidated, surfaces as 500 from builder exceptions)
+        @Test
+        @DisplayName("A1.5: a request with a null issuerDid is rejected with 400")
+        void invalidDto_nullIssuerDid_returns400() {
+            // the downstream service would accept anything - validation must reject the DTO before it is reached
+            when(credentialRequestService.initiateRequest(any(), any(), any(), anyList())).thenReturn(ServiceResult.success("request-id"));
+            var request = new CredentialRequestDto(null, null, List.of(
+                    new CredentialDescriptor(CredentialFormat.VC1_0_JWT, "FooCredential", UUID.randomUUID().toString())
+            ));
+
+            baseRequest()
+                    .contentType(JSON)
+                    .body(request)
+                    .post("/request")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
+            verifyNoInteractions(credentialRequestService);
+        }
+
+        // A1.5: empty credentials array -> 400 with validation message (currently unvalidated, surfaces as 500)
+        @Test
+        @DisplayName("A1.5: a request with an empty credentials array is rejected with 400")
+        void invalidDto_emptyCredentials_returns400() {
+            // the downstream service would accept anything - validation must reject the DTO before it is reached
+            when(credentialRequestService.initiateRequest(any(), any(), any(), anyList())).thenReturn(ServiceResult.success("request-id"));
+            var request = new CredentialRequestDto("did:web:issuer", null, List.of());
+
+            baseRequest()
+                    .contentType(JSON)
+                    .body(request)
+                    .post("/request")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
+            verifyNoInteractions(credentialRequestService);
+        }
+
+        // A1.5: descriptor with null id/format -> 400 with validation message (currently unvalidated, surfaces as 500)
+        @Test
+        @DisplayName("A1.5: a request with a descriptor lacking id and format is rejected with 400")
+        void invalidDto_descriptorWithNullIdAndFormat_returns400() {
+            // the downstream service would accept anything - validation must reject the DTO before it is reached
+            when(credentialRequestService.initiateRequest(any(), any(), any(), anyList())).thenReturn(ServiceResult.success("request-id"));
+            var request = new CredentialRequestDto("did:web:issuer", null, List.of(
+                    new CredentialDescriptor((String) null, "FooCredential", null)
+            ));
+
+            baseRequest()
+                    .contentType(JSON)
+                    .body(request)
+                    .post("/request")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
             verifyNoInteractions(credentialRequestService);
         }
     }
@@ -570,8 +740,9 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
                     .log().ifValidationFails()
                     .statusCode(204);
 
-            verify(mappingRegistry).addMapping("MyTestCredential", "https://example.com/contexts/v1/#TestCredential");
-            verify(mappingRegistry).addMapping("AnotherCredential", "https://example.com/contexts/v1/#GoldMembershipCredential");
+            verify(mappingRegistry).addMapping(PARTICIPANT_ID, "MyTestCredential", "https://example.com/contexts/v1/#TestCredential");
+            verify(mappingRegistry).addMapping(PARTICIPANT_ID, "AnotherCredential", "https://example.com/contexts/v1/#GoldMembershipCredential");
+            verifyNoMoreInteractions(mappingRegistry);
         }
 
         @Test
@@ -590,7 +761,7 @@ class VerifiableCredentialsApiControllerTest extends RestControllerTestBase {
         @Test
         void duplicateDiscriminator_expect400() {
             doThrow(new IllegalArgumentException("Duplicate discriminator"))
-                    .when(mappingRegistry).addMapping(anyString(), anyString());
+                    .when(mappingRegistry).addMapping(anyString(), anyString(), anyString());
 
             baseRequest()
                     .contentType(JSON)

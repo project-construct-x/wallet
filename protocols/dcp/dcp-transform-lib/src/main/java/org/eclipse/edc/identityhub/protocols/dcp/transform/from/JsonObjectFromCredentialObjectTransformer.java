@@ -19,7 +19,7 @@ import jakarta.json.JsonObject;
 import org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject;
 import org.eclipse.edc.jsonld.spi.JsonLdKeywords;
 import org.eclipse.edc.jsonld.spi.JsonLdNamespace;
-import org.eclipse.edc.jsonld.spi.transformer.AbstractNamespaceAwareJsonLdTransformer;
+import org.eclipse.edc.jsonld.spi.transformer.NamespacedJsonLdFromModelTransformer;
 import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.transform.spi.TransformerContext;
 import org.jetbrains.annotations.NotNull;
@@ -27,6 +27,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static jakarta.json.stream.JsonCollectors.toJsonArray;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_BINDING_METHODS_TERM;
+import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_CREDENTIAL_SCHEMA_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_CREDENTIAL_TYPE_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_ISSUANCE_POLICY_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObject.CREDENTIAL_OBJECT_OFFER_REASON_TERM;
@@ -35,7 +36,11 @@ import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialObje
 import static org.eclipse.edc.jsonld.spi.JsonLdKeywords.ID;
 import static org.eclipse.edc.jsonld.spi.JsonLdKeywords.TYPE;
 
-public class JsonObjectFromCredentialObjectTransformer extends AbstractNamespaceAwareJsonLdTransformer<CredentialObject, JsonObject> {
+/**
+ * Transforms a {@link CredentialObject} into an expanded JSON-LD {@code CredentialObject}. The issuance policy is
+ * written as {@code @json} literal.
+ */
+public class JsonObjectFromCredentialObjectTransformer extends NamespacedJsonLdFromModelTransformer<CredentialObject, JsonObject> {
 
     private final TypeManager typeManager;
     private final String typeContext;
@@ -65,15 +70,19 @@ public class JsonObjectFromCredentialObjectTransformer extends AbstractNamespace
                 .map(bindingMethod -> createValue(bindingMethod, xsdNamespace.toIri("string")))
                 .collect(toJsonArray());
 
-        return Json.createObjectBuilder()
+        var builder = Json.createObjectBuilder()
                 .add(ID, credentialObject.getId())
                 .add(TYPE, forNamespace(CREDENTIAL_OBJECT_TERM))
                 .add(forNamespace(CREDENTIAL_OBJECT_OFFER_REASON_TERM), createValue(credentialObject.getOfferReason(), xsdNamespace.toIri("string")))
                 .add(forNamespace(CREDENTIAL_OBJECT_PROFILE_TERM), p)
                 .add(forNamespace(CREDENTIAL_OBJECT_BINDING_METHODS_TERM), bindingMethods)
                 .add(forNamespace(CREDENTIAL_OBJECT_CREDENTIAL_TYPE_TERM), credentialObject.getCredentialType())
-                .add(forNamespace(CREDENTIAL_OBJECT_ISSUANCE_POLICY_TERM), issuancePolicyJson)
-                .build();
+                .add(forNamespace(CREDENTIAL_OBJECT_ISSUANCE_POLICY_TERM), issuancePolicyJson);
+
+        if (credentialObject.getCredentialSchema() != null) {
+            builder.add(forNamespace(CREDENTIAL_OBJECT_CREDENTIAL_SCHEMA_TERM), credentialObject.getCredentialSchema());
+        }
+        return builder.build();
     }
 
 

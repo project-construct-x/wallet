@@ -39,6 +39,12 @@ import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.identityhub.spi.participantcontext.model.KeyPairUsage.CREDENTIAL_SIGNING;
 import static org.eclipse.edc.spi.result.Result.success;
 
+/**
+ * {@link CredentialGeneratorRegistry} that delegates to the {@link CredentialGenerator} added for the requested format.
+ * Credentials are signed with the active {@code CREDENTIAL_SIGNING} key pair of the participant context. When a
+ * credential is generated, the claims are first mapped with the {@link IssuanceClaimsMapper}, and the DID of the given
+ * holder becomes the subject, or the DID of the issuer if no holder is given.
+ */
 public class CredentialGeneratorRegistryImpl implements CredentialGeneratorRegistry {
 
 
@@ -64,6 +70,11 @@ public class CredentialGeneratorRegistryImpl implements CredentialGeneratorRegis
     @Override
     public void addGenerator(CredentialFormat credentialFormat, CredentialGenerator credentialGenerator) {
         generators.put(credentialFormat, credentialGenerator);
+    }
+
+    @Override
+    public boolean supports(CredentialFormat credentialFormat) {
+        return generators.containsKey(credentialFormat);
     }
 
     @Override
@@ -103,7 +114,7 @@ public class CredentialGeneratorRegistryImpl implements CredentialGeneratorRegis
                     .orElseThrow(f -> new EdcException(f.getFailureDetail()));
 
             var participantDid = ofNullable(participantId)
-                    .map(holderId -> holderService.findById(holderId).orElseThrow(f -> new EdcException(f.getFailureDetail())))
+                    .map(holderId -> holderService.findById(participantContextId, holderId).orElseThrow(f -> new EdcException(f.getFailureDetail())))
                     .map(Holder::getDid)
                     .orElse(issuerDid);
 

@@ -17,6 +17,7 @@ package org.eclipse.edc.identityhub;
 import org.eclipse.edc.iam.decentralizedclaims.spi.verification.SignatureSuiteRegistry;
 import org.eclipse.edc.identityhub.accesstoken.rules.ClaimIsPresentRule;
 import org.eclipse.edc.identityhub.defaults.EdcScopeToCriterionTransformer;
+import org.eclipse.edc.identityhub.defaults.RegexScopeToCriterionTransformer;
 import org.eclipse.edc.identityhub.defaults.store.InMemoryCredentialOfferStore;
 import org.eclipse.edc.identityhub.defaults.store.InMemoryCredentialStore;
 import org.eclipse.edc.identityhub.defaults.store.InMemoryHolderCredentialRequestStore;
@@ -25,9 +26,11 @@ import org.eclipse.edc.identityhub.defaults.store.InMemorySignatureSuiteRegistry
 import org.eclipse.edc.identityhub.spi.credential.request.store.HolderCredentialRequestStore;
 import org.eclipse.edc.identityhub.spi.keypair.store.KeyPairResourceStore;
 import org.eclipse.edc.identityhub.spi.transformation.DiscriminatorMappingRegistry;
+import org.eclipse.edc.identityhub.spi.transformation.ScopeMappingRegistry;
 import org.eclipse.edc.identityhub.spi.transformation.ScopeToCriterionTransformer;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialOfferStore;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
+import org.eclipse.edc.identityhub.verification.RequiredJtiValidationRule;
 import org.eclipse.edc.jsonld.spi.JsonLd;
 import org.eclipse.edc.jwt.spi.signer.JwsSignerProvider;
 import org.eclipse.edc.jwt.validation.jti.JtiValidationStore;
@@ -37,16 +40,20 @@ import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Provider;
 import org.eclipse.edc.runtime.metamodel.annotation.Setting;
 import org.eclipse.edc.security.token.jwt.DefaultJwsSignerProvider;
+import org.eclipse.edc.spi.monitor.Monitor;
 import org.eclipse.edc.spi.query.CriterionOperatorRegistry;
+import org.eclipse.edc.spi.system.ExecutorInstrumentation;
 import org.eclipse.edc.spi.system.ServiceExtension;
 import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.token.rules.ExpirationIssuedAtValidationRule;
-import org.eclipse.edc.token.rules.JtiValidationRule;
 import org.eclipse.edc.token.rules.NotBeforeValidationRule;
 import org.eclipse.edc.token.spi.TokenValidationRulesRegistry;
 
 import java.net.URISyntaxException;
 import java.time.Clock;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 import static org.eclipse.edc.iam.decentralizedclaims.spi.DcpConstants.DSPACE_DCP_V_1_0_CONTEXT;
 import static org.eclipse.edc.iam.verifiablecredentials.spi.VcConstants.DID_CONTEXT_URL;
@@ -60,6 +67,12 @@ import static org.eclipse.edc.identityhub.spi.verification.SelfIssuedTokenConsta
 import static org.eclipse.edc.identityhub.spi.verification.SelfIssuedTokenConstants.DCP_PRESENTATION_SELF_ISSUED_TOKEN_CONTEXT;
 import static org.eclipse.edc.identityhub.spi.verification.SelfIssuedTokenConstants.TOKEN_CLAIM;
 
+/**
+ * Provides the in-memory default stores and the default {@link ScopeToCriterionTransformer},
+ * {@link SignatureSuiteRegistry} and {@link JwsSignerProvider}. Registers the validation rules for the self-issued
+ * tokens and the access tokens of DCP presentation requests, and caches the JSON-LD context documents that are bundled
+ * on the classpath.
+ */
 @Extension(NAME)
 public class DefaultServicesExtension implements ServiceExtension {
 
@@ -73,15 +86,17 @@ public class DefaultServicesExtension implements ServiceExtension {
     public static final String NAME = "IdentityHub Default Services Extension";
 
     static final String ACCESSTOKEN_JTI_VALIDATION_ACTIVATE = "edc.iam.accesstoken.jti.validation";
-    @Setting(key = ACCESSTOKEN_JTI_VALIDATION_ACTIVATE, description = "Activates the JTI check: access tokens can only be used once to guard against replay attacks", defaultValue = "false")
+    @Setting(key = ACCESSTOKEN_JTI_VALIDATION_ACTIVATE, description = "Activates the JTI check: access tokens can only be used once to guard against replay attacks", defaultValue = "true")
     private boolean activateJtiCheck;
+
+    static final String JTI_CLEANUP_PERIOD = "edc.sql.store.jti.cleanup.period";
+    @Setting(key = JTI_CLEANUP_PERIOD, description = "The period in seconds, in which expired JTI entries are deleted while the JTI check is activated", defaultValue = "60")
+    private long jtiCleanupPeriod;
 
     @Inject
     private TokenValidationRulesRegistry registry;
     @Inject
     private PrivateKeyResolver privateKeyResolver;
-    @Inject
-    private JtiValidationStore jwtValidationStore;
     @Inject
     private Clock clock;
     @Inject
@@ -92,6 +107,13 @@ public class DefaultServicesExtension implements ServiceExtension {
     private JtiValidationStore jtiValidationStore;
     @Inject
     private DiscriminatorMappingRegistry discriminatorMappingRegistry;
+    @Inject
+    private ScopeMappingRegistry scopeMappingRegistry;
+    @Inject
+    private ExecutorInstrumentation executorInstrumentation;
+
+    private Monitor monitor;
+    private ScheduledExecutorService jtiEntryReaper;
 
     @Override
     public String name() {
@@ -100,23 +122,42 @@ public class DefaultServicesExtension implements ServiceExtension {
 
     @Override
     public void initialize(ServiceExtensionContext context) {
+        monitor = context.getMonitor();
         var accessTokenRule = new ClaimIsPresentRule(TOKEN_CLAIM);
         registry.addRule(DCP_PRESENTATION_SELF_ISSUED_TOKEN_CONTEXT, accessTokenRule);
-        registry.addRule(DCP_PRESENTATION_SELF_ISSUED_TOKEN_CONTEXT, new ExpirationIssuedAtValidationRule(clock, 5, true));
+        registry.addRule(DCP_PRESENTATION_SELF_ISSUED_TOKEN_CONTEXT, new ExpirationIssuedAtValidationRule(clock, 5, false));
         registry.addRule(DCP_PRESENTATION_SELF_ISSUED_TOKEN_CONTEXT, new NotBeforeValidationRule(clock, 5, true));
 
         var scopeIsPresentRule = new ClaimIsPresentRule(ACCESS_TOKEN_SCOPE_CLAIM);
         registry.addRule(DCP_PRESENTATION_ACCESS_TOKEN_CONTEXT, scopeIsPresentRule);
+        registry.addRule(DCP_PRESENTATION_ACCESS_TOKEN_CONTEXT, new ExpirationIssuedAtValidationRule(clock, 5, false));
+        registry.addRule(DCP_PRESENTATION_ACCESS_TOKEN_CONTEXT, new NotBeforeValidationRule(clock, 5, true));
 
         if (activateJtiCheck) {
-            registry.addRule(DCP_PRESENTATION_SELF_ISSUED_TOKEN_CONTEXT, new JtiValidationRule(jtiValidationStore, context.getMonitor()));
-            registry.addRule(DCP_PRESENTATION_ACCESS_TOKEN_CONTEXT, new JtiValidationRule(jwtValidationStore, context.getMonitor()));
+            registry.addRule(DCP_PRESENTATION_SELF_ISSUED_TOKEN_CONTEXT, new RequiredJtiValidationRule(jtiValidationStore, context.getMonitor()));
+            registry.addRule(DCP_PRESENTATION_ACCESS_TOKEN_CONTEXT, new RequiredJtiValidationRule(jtiValidationStore, context.getMonitor()));
         } else {
             context.getMonitor().warning("JWT Token ID (\"jti\" claim) Validation is not active. Please consider setting '%s=true' for protection against replay attacks".formatted(ACCESSTOKEN_JTI_VALIDATION_ACTIVATE));
         }
 
         // Setup API
         cacheContextDocuments(getClass().getClassLoader());
+    }
+
+    @Override
+    public void start() {
+        if (activateJtiCheck) {
+            // the entries expire with their tokens, and are deleted periodically, so that they do not accumulate
+            jtiEntryReaper = executorInstrumentation.instrument(Executors.newSingleThreadScheduledExecutor(), "JTI Validation Entry Reaper");
+            jtiEntryReaper.scheduleAtFixedRate(this::deleteExpiredJtiEntries, jtiCleanupPeriod, jtiCleanupPeriod, TimeUnit.SECONDS);
+        }
+    }
+
+    @Override
+    public void shutdown() {
+        if (jtiEntryReaper != null) {
+            jtiEntryReaper.shutdownNow();
+        }
     }
 
     @Provider(isDefault = true)
@@ -131,7 +172,9 @@ public class DefaultServicesExtension implements ServiceExtension {
 
     @Provider(isDefault = true)
     public ScopeToCriterionTransformer createScopeTransformer(ServiceExtensionContext context) {
-        return new EdcScopeToCriterionTransformer(discriminatorMappingRegistry);
+        return new RegexScopeToCriterionTransformer(
+                scopeMappingRegistry,
+                new EdcScopeToCriterionTransformer(discriminatorMappingRegistry));
     }
 
     @Provider(isDefault = true)
@@ -152,6 +195,16 @@ public class DefaultServicesExtension implements ServiceExtension {
     @Provider(isDefault = true)
     public CredentialOfferStore createCredentialOfferStore() {
         return new InMemoryCredentialOfferStore(clock, criterionOperatorRegistry);
+    }
+
+    private void deleteExpiredJtiEntries() {
+        // an exception would end the periodic execution
+        try {
+            jtiValidationStore.deleteExpired()
+                    .onFailure(f -> monitor.warning("Failed to delete expired JTI entries: %s".formatted(f.getFailureDetail())));
+        } catch (RuntimeException e) {
+            monitor.warning("Failed to delete expired JTI entries", e);
+        }
     }
 
     private void cacheContextDocuments(ClassLoader classLoader) {

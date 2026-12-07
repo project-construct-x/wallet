@@ -20,11 +20,16 @@ import org.eclipse.edc.sql.translation.PostgresqlOperatorTranslator;
 import org.eclipse.edc.sql.translation.SqlQueryStatement;
 
 import static java.lang.String.format;
+import static org.eclipse.edc.sql.statement.SqlExecuteStatement.equalTo;
 
+/**
+ * Builds the SQL templates of the {@link HolderStoreStatements} from its table and column names. The insert uses
+ * {@code ON CONFLICT DO NOTHING}. Queries are translated with the {@link HolderMapping}.
+ */
 public class BaseSqlDialectStatements implements HolderStoreStatements {
     @Override
     public String getInsertTemplate() {
-        return executeStatement()
+        var insert = executeStatement()
                 .column(getIdColumn())
                 .column(getParticipantContextIdColumn())
                 .column(getDidColumn())
@@ -34,29 +39,32 @@ public class BaseSqlDialectStatements implements HolderStoreStatements {
                 .column(getAnonymousColumn())
                 .jsonColumn(getPropertiesColumn())
                 .insertInto(getHoldersTable());
+        // a row that conflicts with an existing one is not inserted. Unlike a failed statement, this does not abort the
+        // surrounding transaction
+        return insert.replaceFirst(";\\s*$", "") + " ON CONFLICT DO NOTHING;";
     }
 
     @Override
     public String getUpdateTemplate() {
+        // a holder is identified by its owner and its ID, so neither is changed
         return executeStatement()
-                .column(getIdColumn())
                 .column(getDidColumn())
                 .column(getHolderNameColumn())
                 .column(getCreateTimestampColumn())
                 .column(getLastModifiedTimestampColumn())
                 .column(getAnonymousColumn())
                 .jsonColumn(getPropertiesColumn())
-                .update(getHoldersTable(), getIdColumn());
+                .update(getHoldersTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override
     public String getDeleteByIdTemplate() {
-        return executeStatement().delete(getHoldersTable(), getIdColumn());
+        return executeStatement().delete(getHoldersTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override
     public String getFindByIdTemplate() {
-        return format("SELECT * FROM %s WHERE %s = ?", getHoldersTable(), getIdColumn());
+        return format("SELECT * FROM %s WHERE %s = ? AND %s = ?", getHoldersTable(), getParticipantContextIdColumn(), getIdColumn());
 
     }
 

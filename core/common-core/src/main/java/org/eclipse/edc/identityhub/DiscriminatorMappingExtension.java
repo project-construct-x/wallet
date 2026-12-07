@@ -15,16 +15,23 @@
 package org.eclipse.edc.identityhub;
 
 import org.eclipse.edc.identityhub.defaults.DiscriminatorMappingRegistryImpl;
+import org.eclipse.edc.identityhub.spi.participantcontext.events.ParticipantContextDeleted;
 import org.eclipse.edc.identityhub.spi.transformation.DiscriminatorMappingRegistry;
 import org.eclipse.edc.runtime.metamodel.annotation.Extension;
+import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Provider;
 import org.eclipse.edc.runtime.metamodel.annotation.Setting;
+import org.eclipse.edc.spi.event.EventRouter;
 import org.eclipse.edc.spi.system.ServiceExtension;
 import org.eclipse.edc.spi.system.ServiceExtensionContext;
 
 import static org.eclipse.edc.identityhub.DiscriminatorMappingExtension.NAME;
 
 
+/**
+ * Provides the default {@link DiscriminatorMappingRegistry}, seeded with the alias-to-discriminator mappings configured
+ * under {@link #CONFIG_PREFIX}. The mappings of a participant context are removed on {@link ParticipantContextDeleted}.
+ */
 @Extension(NAME)
 public class DiscriminatorMappingExtension implements ServiceExtension {
 
@@ -38,6 +45,9 @@ public class DiscriminatorMappingExtension implements ServiceExtension {
     public static final String DISCRIMINATOR_ALIAS_SUFFIX = "alias";
 
     public static final String NAME = "Discriminator Mapping Extension";
+
+    @Inject
+    private EventRouter eventRouter;
 
     @Override
     public String name() {
@@ -57,6 +67,8 @@ public class DiscriminatorMappingExtension implements ServiceExtension {
             discriminatorMappingRegistry.addMapping(alias, value);
         });
 
+        // a participant context's mappings must not outlive the participant context
+        eventRouter.registerSync(ParticipantContextDeleted.class, discriminatorMappingRegistry);
         return discriminatorMappingRegistry;
     }
 }

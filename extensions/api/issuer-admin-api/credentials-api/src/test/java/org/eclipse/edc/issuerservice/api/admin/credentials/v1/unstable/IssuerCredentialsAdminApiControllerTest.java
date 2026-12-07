@@ -68,7 +68,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
     @BeforeEach
     void setUp() {
         when(authorizationService.authorize(any(), anyString(), anyString(), any())).thenReturn(ServiceResult.success());
-        when(credentialOfferService.sendCredentialOffer(anyString(), anyString(), anyCollection())).thenReturn(ServiceResult.success());
+        when(credentialOfferService.sendCredentialOffer(anyString(), anyString(), anyCollection(), any())).thenReturn(ServiceResult.success());
     }
 
     @Test
@@ -104,7 +104,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
 
     @Test
     void revokeCredential_whenAlreadyRevoked() {
-        when(credentialStatusService.revokeCredential(anyString()))
+        when(credentialStatusService.revokeCredential(eq(PARTICIPANT_ID_ENCODED), anyString()))
                 .thenReturn(ServiceResult.success());
 
         baseRequest()
@@ -117,7 +117,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
 
     @Test
     void revokeCredential_whenNotFound() {
-        when(credentialStatusService.revokeCredential(anyString()))
+        when(credentialStatusService.revokeCredential(eq(PARTICIPANT_ID_ENCODED), anyString()))
                 .thenReturn(ServiceResult.notFound("foo"));
 
         baseRequest()
@@ -147,7 +147,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
 
     @Test
     void checkRevocationStatus_whenNotRevoked() {
-        when(credentialStatusService.getCredentialStatus(eq("test-credential-id")))
+        when(credentialStatusService.getCredentialStatus(eq(PARTICIPANT_ID_ENCODED), eq("test-credential-id")))
                 .thenReturn(ServiceResult.success());
         baseRequest()
                 .get("/test-credential-id/status")
@@ -158,7 +158,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
 
     @Test
     void checkRevocationStatus_whenRevoked() {
-        when(credentialStatusService.getCredentialStatus(eq("test-credential-id")))
+        when(credentialStatusService.getCredentialStatus(eq(PARTICIPANT_ID_ENCODED), eq("test-credential-id")))
                 .thenReturn(ServiceResult.success("revocation"));
 
         baseRequest()
@@ -170,7 +170,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
 
     @Test
     void checkRevocationStatus_whenNotFound() {
-        when(credentialStatusService.getCredentialStatus(eq("test-credential-id")))
+        when(credentialStatusService.getCredentialStatus(eq(PARTICIPANT_ID_ENCODED), eq("test-credential-id")))
                 .thenReturn(ServiceResult.notFound("foo"));
 
         baseRequest()
@@ -184,13 +184,13 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
     @Test
     void sendCredentialOffer() {
         baseRequest()
-                .body(new CredentialOfferDto("holder", List.of(CREDENTIAL_OBJECT_ID)))
+                .body(new CredentialOfferDto("holder", List.of(CREDENTIAL_OBJECT_ID), null))
                 .post("/offer")
                 .then()
                 .log().ifValidationFails()
                 .statusCode(204);
 
-        verify(credentialOfferService).sendCredentialOffer(anyString(), eq("holder"), anyCollection());
+        verify(credentialOfferService).sendCredentialOffer(anyString(), eq("holder"), anyCollection(), any());
     }
 
     @Test
@@ -198,7 +198,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
         when(authorizationService.authorize(any(), anyString(), anyString(), any()))
                 .thenReturn(ServiceResult.notFound("holder"));
         baseRequest()
-                .body(new CredentialOfferDto("holder", List.of(CREDENTIAL_OBJECT_ID)))
+                .body(new CredentialOfferDto("holder", List.of(CREDENTIAL_OBJECT_ID), null))
                 .post("/offer")
                 .then()
                 .log().ifValidationFails()
@@ -214,7 +214,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
         when(authorizationService.authorize(any(), anyString(), anyString(), any()))
                 .thenReturn(ServiceResult.unauthorized("barbaz"));
         baseRequest()
-                .body(new CredentialOfferDto("holder", List.of(CREDENTIAL_OBJECT_ID)))
+                .body(new CredentialOfferDto("holder", List.of(CREDENTIAL_OBJECT_ID), null))
                 .post("/offer")
                 .then()
                 .log().ifValidationFails()
@@ -227,17 +227,17 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
 
     @Test
     void sendCredentialOffer_whenServiceFails() {
-        when(credentialOfferService.sendCredentialOffer(anyString(), anyString(), anyCollection()))
+        when(credentialOfferService.sendCredentialOffer(anyString(), anyString(), anyCollection(), any()))
                 .thenReturn(ServiceResult.notFound("foo"));
         baseRequest()
-                .body(new CredentialOfferDto("holder", List.of(CREDENTIAL_OBJECT_ID)))
+                .body(new CredentialOfferDto("holder", List.of(CREDENTIAL_OBJECT_ID), null))
                 .post("/offer")
                 .then()
                 .log().ifValidationFails()
                 .statusCode(400)
                 .body(containsString("foo"));
 
-        verify(credentialOfferService).sendCredentialOffer(anyString(), eq("holder"), anyCollection());
+        verify(credentialOfferService).sendCredentialOffer(anyString(), eq("holder"), anyCollection(), any());
     }
 
     @Override
@@ -264,7 +264,7 @@ class IssuerCredentialsAdminApiControllerTest extends RestControllerTestBase {
     private RequestSpecification baseRequest() {
         return given()
                 .contentType("application/json")
-                .baseUri("http://localhost:" + port + Versions.UNSTABLE + "/participants/%s/credentials".formatted(PARTICIPANT_ID_ENCODED))
+                .baseUri("http://localhost:" + port + Versions.STABLE + "/participants/%s/credentials".formatted(PARTICIPANT_ID_ENCODED))
                 .when();
     }
 }

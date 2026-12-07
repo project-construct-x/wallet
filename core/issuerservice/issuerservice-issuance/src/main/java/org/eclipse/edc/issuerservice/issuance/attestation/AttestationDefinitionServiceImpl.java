@@ -28,6 +28,11 @@ import java.util.Collection;
 import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.spi.result.ServiceResult.from;
 
+/**
+ * {@link AttestationDefinitionService} that keeps attestation definitions in the {@link AttestationDefinitionStore} and
+ * runs every operation in a transaction. A definition is only created if it passes the validator that the
+ * {@link AttestationDefinitionValidatorRegistry} holds for its attestation type.
+ */
 public class AttestationDefinitionServiceImpl implements AttestationDefinitionService {
 
     private final TransactionContext transactionContext;
@@ -50,13 +55,13 @@ public class AttestationDefinitionServiceImpl implements AttestationDefinitionSe
     }
 
     @Override
-    public ServiceResult<Void> deleteAttestation(String attestationId) {
-        return transactionContext.execute(() -> from(attestationDefinitionStore.deleteById(attestationId)));
+    public ServiceResult<Void> deleteAttestation(String participantContextId, String attestationId) {
+        return transactionContext.execute(() -> from(attestationDefinitionStore.deleteById(participantContextId, attestationId)));
     }
 
     @Override
-    public ServiceResult<AttestationDefinition> getAttestationById(String attestationId) {
-        return transactionContext.execute(() -> ofNullable(attestationDefinitionStore.resolveDefinition(attestationId))
+    public ServiceResult<AttestationDefinition> getAttestationById(String participantContextId, String attestationId) {
+        return transactionContext.execute(() -> ofNullable(attestationDefinitionStore.resolveDefinition(participantContextId, attestationId))
                 .map(ServiceResult::success)
                 .orElseGet(() -> ServiceResult.notFound("No attestation with id %s was found".formatted(attestationId))));
     }

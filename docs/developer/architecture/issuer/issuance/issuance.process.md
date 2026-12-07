@@ -109,7 +109,6 @@ credential type and requirements for issuance:
 ```json
 {
   "credentialType": "MembershipCredential",
-  "format": "vc20-bssl/jwt",
   "jsonSchema": "",
   "validity": 1000000,
   "attestations": [
@@ -132,8 +131,8 @@ credential type and requirements for issuance:
       "required": true
     },
     {
-      "input": "expiration",
-      "output": "expirationDate"
+      "input": "onboarding.membershipLevel",
+      "output": "credentialSubject.membershipLevel"
     }
   ]
 }
@@ -144,7 +143,7 @@ This is deserialized to:
 ```java
 public class CredentialDefinition {
     private String credentialType;
-    private String format;
+    private String profile;
     private String jsonSchema;
     private String jsonSchemaUrl;
     private long validity;
@@ -159,15 +158,45 @@ public class CredentialDefinition {
 The following properties are defined:
 
 - `credentialType`: The credential type, e.g. `MembershipCredential`
-- `format`: The credential format, e.g. `vc20-bssl/jwt` or `vc11-sl2021/jwt`. This should correspond to
-  the [DCP profile](https://eclipse-dataspace-dcp.github.io/decentralized-claims-protocol/v1.0.1/#profiles-of-the-decentralized-claims-protocol).
+- `profile`: The [DCP profile](#dcp-profile) under which the credentials are issued, e.g. `vc20-bssl/jwt`. It
+  determines their format. It is optional only if the Issuer Service supports exactly one profile, which the
+  credential definition then gets. It cannot be changed: an update without a profile keeps the stored one.
 - `jsonSchema`: The unparsed credential JSON Schema (mutually exclusive with `jsonSchemaUrl`).
 - `jsonSchemaUrl`: A URL pointing to the credential JSON Schema (mutually exclusive with `jsonSchema`).
 - `validity`: An optional validity defining the length of time the credential should be valid for in milliseconds.
 - `attestations`: The attestation sources that will be executed for an issuance request.
-- `additionalContext`: Additional JSON-LD context entries to include in the credential.
+- `additionalContext`: Additional JSON-LD context entries to include in the credential. Each entry must be an
+  absolute URI and must not be a base context of the VC Data Model (`https://www.w3.org/2018/credentials/v1`,
+  `https://www.w3.org/ns/credentials/v2`), which the issuer sets itself.
 - `rules`: The rules that will be evaluated to determine if a credential should be issued.
-- `mappings`: How data is mapped into the issued credential.
+- `mappings`: How data is mapped into the issued credential. Mappings may not write to the properties the Issuer
+  Service sets itself (`@context`, `id`, `type`, `issuer`, `issuanceDate`, `validFrom`, `expirationDate`, `validUntil`,
+  `credentialStatus` and `proof`).
+
+### DCP profile
+
+Each credential definition has a
+[DCP profile](https://eclipse-dataspace-dcp.github.io/decentralized-claims-protocol/v1.0.1/#profiles-of-the-decentralized-claims-protocol).
+It determines the format of the issued credentials and how their status is presented:
+
+| Profile           | Credential format | Status list                                                    |
+|-------------------|-------------------|----------------------------------------------------------------|
+| `vc20-bssl/jwt`   | `VC2_0_JOSE`      | Bitstring Status List, a VCDM 2.0 credential secured with JOSE |
+| `vc11-sl2021/jwt` | `VC1_0_JWT`       | StatusList2021, a VCDM 1.1 credential secured as a VC-JWT      |
+
+The profiles the Issuer Service supports are configured as a comma-separated list with `edc.issuer.dcp.profile`. If it
+is not set, the Issuer Service supports every registered profile it can handle. The issuer metadata lists each
+credential definition under its profile. A credential definition whose profile is no longer supported, e.g. after the
+configuration changed, is not offered in the metadata, and requests for it are rejected.
+
+The Issuer Admin API lists the registered profiles under `GET /v1/dcp-profiles`, each with its credential format, its
+status list type and whether the Issuer Service supports it (`enabled`). It requires the
+`issuer-admin-api:read` scope.
+
+The Issuer Service does not start with a configured profile that is not registered, or that it cannot handle. Other profiles can
+be supported by extensions: they register the profile in the `DcpProfileRegistry` in their `initialize()` method, add a `CredentialGenerator` for its
+format and register a `StatusListManager` for its status list type in the `StatusListManagerRegistry`. Profiles with
+the same status list type share that manager.
 
 ### Request Processing
 
@@ -255,7 +284,8 @@ of the `AttestationSourceFactory`, which instantiates an `AttestationSource` res
 When an issuance request is received, the Issuer Service will collect all `CredentialDefinition`s and combine the
 `attestations` into a set to eliminate duplicates. An `AttestationContext` will be created containing the holder
 `DID` and any `ClaimTokens` associated with Verified Presentations (validated) gathered as part of the issuance
-protocol. These will be passed to the `AttestationPipeline` for evaluation:
+protocol. The validated claims of the Holder's Self-Issued ID token are available under the
+`AttestationContext.SELF_ISSUED_TOKEN_CLAIMS` key. These will be passed to the `AttestationPipeline` for evaluation:
 
 ```java
 public interface AttestationPipeline {
@@ -340,7 +370,7 @@ complete successfully, an `IssuanceProcess` is created:
 ```java
 public class IssuanceProcess {
     public enum State {
-        SUBMITTED, APPROVED, DELIVERED, ERRORED
+        SUBMITTED, APPROVED, DELIVERING, DELIVERED, REJECTING, ERRORED
     }
 
     private final State state = State.SUBMITTED;
@@ -376,6 +406,12 @@ returned to the client.
 
 An `IssuanceProcessManager` will periodically scan and process persisted `IssuanceProcess` instances.
 
+An `IssuanceProcess` is leased while it is processed, so that only one runtime processes it at a time. A runtime whose
+lease expires while it is still processing an `IssuanceProcess` cannot save it anymore once another runtime has saved it:
+the `IssuanceProcessStore` saves an `IssuanceProcess` only if its state timestamp in the store is still the one it was
+read with (`IssuanceProcess#getStoredStateTimestamp`). The runtime then neither emits events for the `IssuanceProcess`,
+nor notifies the holder of it. Stores backed by a shared database must therefore implement that check.
+
 ##### The `SUBMITTED` State
 
 The `IssuanceProcessManager` will ignore the `SUBMITTED` state as it is up to an external approval system to advance the
@@ -384,17 +420,84 @@ state.
 ##### The `APPROVED` State
 
 The `IssuanceProcessManager` will individually process `credentialDefinitions` entries by executing `mappings` against
-the persisted `claims` and feeding that data to a credential generation process. When all Verifiable Credentials have
-been generated, delivery will be attempted to the holder's CredentialService. `CredentialResource`s will be
-transacitonally saved to persistent storage as part of the delivery process. If successful, the `IssuanceProcess` will
-be transitioned to the `DELIVERED` state.
+the persisted `claims` and feeding that data to a credential generation process. Each generated Verifiable Credential is
+added to the issuer's status list. Then all of them are recorded as `CredentialResource`s (usage `IssuanceTracking`),
+transactionally and before any of them is delivered, so that the issuer keeps track of every credential a holder may
+receive. The records do not contain the signed credential. They are linked to the `IssuanceProcess` through the
+`issuanceProcessId` metadata entry. Once recorded, the `IssuanceProcess` is transitioned to the `DELIVERING` state.
 
-If delivery is not successful, the transaction will be rolled back and generation will be tried again for a configured
-time period and transitioned to `ERROR` if delivery is not successful.
+If the credentials cannot be generated or recorded, this is retried for a configured number of times, and the
+`IssuanceProcess` is transitioned to `REJECTING` if it still does not succeed. If the credentials of the `IssuanceProcess`
+are recorded already, e.g. by an earlier attempt that could not save the `IssuanceProcess`, they are not generated again.
+
+##### The `DELIVERING` State
+
+The `IssuanceProcessManager` signs the recorded credentials and delivers them to the holder's CredentialService. Their
+validity starts when they are signed and keeps its original length, so that the holder gets all of it, however long the
+issuance takes. The records are updated accordingly before the credentials are delivered. If delivery is successful,
+the `IssuanceProcess` is transitioned to the `DELIVERED` state.
+
+If delivery is not successful, it is retried for a configured number of times, always with the same credentials, and
+the `IssuanceProcess` is transitioned to `REJECTING` if it still does not succeed. Until the `IssuanceProcess` is
+`DELIVERED`, the Credential Request Status API reports the request as `RECEIVED`.
+
+An `IssuanceProcess` that fails in the `DELIVERING` state leaves its credentials recorded as `ISSUED`, although it is
+unknown whether the holder has received them, e.g. if a delivery timed out after the holder had stored them. They are
+not revoked, because that would leave the holder to deal with a failure of the issuer. Instead, a `SEVERE` message lists
+the affected records, which need manual reconciliation.
+
+##### Retries
+
+Generating, recording and delivering credentials, as well as rejections, are retried with a growing delay: the n-th retry waits the base delay
+times 2 to the power of n, but at most the maximum delay. By default, the retries are 2 s, 4 s, ..., 256 s apart, and
+5 min after that, so that an `IssuanceProcess` keeps being retried for about six hours, e.g. while the holder is
+unavailable. The following settings control this:
+
+| Setting                                         | Description                                                  | Default  |
+|-------------------------------------------------|--------------------------------------------------------------|----------|
+| `edc.issuer.issuance.send.retry.limit`          | How many times an operation is retried before it fails       | `80`     |
+| `edc.issuer.issuance.send.retry.base-delay.ms`  | The base delay of retries in milliseconds                    | `1000`   |
+| `edc.issuer.issuance.send.retry.max-delay.ms`   | The maximum delay between two retries in milliseconds        | `300000` |
+| `edc.issuer.issuance.state-machine.iteration-wait-millis` | How long the state machine waits between iterations in milliseconds | `1000` |
+| `edc.issuer.issuance.state-machine.batch-size`  | How many `IssuanceProcess`es are processed per iteration     | `10`     |
+
+The state machine leases a batch of `IssuanceProcess`es at once. It generates, records and signs the credentials one
+by one, and delivers them, as well as rejections, asynchronously: it goes on with the next `IssuanceProcess` while
+waiting for the holder, so that the deliveries of a batch run concurrently. How many are in flight at once is limited by
+the runtime's HTTP client, with `edc.http.client.max.requests` in total and `edc.http.client.max.requests.per.host` per
+holder's credential service (`64` and `5` by default). A deployment in which many holders share a credential service,
+e.g. a multi-tenant IdentityHub, may raise the latter.
+
+The lease must outlast the processing of the whole batch, otherwise another IssuerService runtime may process the same
+`IssuanceProcess`es in the meantime, and e.g. issue and deliver their credentials twice. So the credentials are
+delivered with a call timeout, and without retries of the HTTP client, as the state machine retries the delivery
+anyway. A warning is logged if the batch size times the call timeout is not less than the lease duration.
+
+| Setting                                                   | Description                                                                 | Default  |
+|-----------------------------------------------------------|-----------------------------------------------------------------------------|----------|
+| `edc.issuer.issuance.state-machine.lease-duration-millis` | How long the `IssuanceProcess`es of a batch are leased, in milliseconds     | `300000` |
+| `edc.issuer.issuance.send.connect-timeout.ms`             | How long connecting to the holder may take, in milliseconds                 | `5000`   |
+| `edc.issuer.issuance.send.call-timeout.ms`                | How long delivering the credentials may take, in milliseconds              | `15000`  |
+
+A holder gives up waiting for its credentials after 24 hours by default (`edc.iam.credential.request.tracked.timeout`),
+or after six hours if its request does not report the `issuanceProcessId`
+(`edc.iam.credential.request.untracked.timeout`), and refuses credentials that arrive later. A longer retry window is
+only useful if holders wait longer as well.
 
 ##### The `DELIVERED` State
 
 The `DELIVERED` state is terminal.
+
+##### The `REJECTING` State
+
+The `IssuanceProcess` has failed, and the `IssuanceProcessManager` tells the holder so, so that it stops waiting for
+credentials that are never coming. The holder only gets a generic rejection reason, as the error of the
+`IssuanceProcess` may disclose internal details. The error is kept in the `errorDetail` of the `IssuanceProcess` and in
+the log. The Credential Request Status API reports the request as `REJECTED`.
+
+If the rejection cannot be delivered, it is retried for a configured number of times. Either way, the `IssuanceProcess`
+is then transitioned to `ERRORED`, and the holder's access token is discarded. A holder that has not been notified
+learns about the rejection by polling the Credential Request Status API.
 
 ##### The `ERRORED` State
 

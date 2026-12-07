@@ -33,6 +33,10 @@ import org.eclipse.edc.web.spi.ApiErrorDetail;
 import java.util.Collection;
 import java.util.List;
 
+/**
+ * Identity API of IdentityHub for managing participant contexts, including their API tokens, STS client secrets and
+ * scopes.
+ */
 @OpenAPIDefinition(info = @Info(description = "This is the Identity API for manipulating ParticipantContexts", title = "ParticipantContext Management API", version = "1"))
 @Tag(name = "Participant Context")
 public interface ParticipantContextApi {
@@ -83,7 +87,19 @@ public interface ParticipantContextApi {
     )
     String regenerateParticipantToken(String participantContextId, SecurityContext securityContext);
 
-    @Operation(description = "Activates a ParticipantContext. This operation is idempotent, i.e. activating an already active ParticipantContext is a NOOP.",
+    @Operation(description = "Regenerates the client secret of the STS account of a ParticipantContext and returns the new secret. The previous secret is no longer valid.",
+            operationId = "regenerateStsClientSecret",
+            responses = {
+                    @ApiResponse(responseCode = "200", description = "The client secret was regenerated successfully", content = {@Content(schema = @Schema(implementation = String.class))}),
+                    @ApiResponse(responseCode = "401", description = "The request could not be completed, because either the authentication was missing or was not valid.",
+                            content = @Content(array = @ArraySchema(schema = @Schema(implementation = ApiErrorDetail.class)), mediaType = "application/json")),
+                    @ApiResponse(responseCode = "404", description = "A ParticipantContext with the given ID does not exist, or it has no STS account.",
+                            content = @Content(array = @ArraySchema(schema = @Schema(implementation = ApiErrorDetail.class)), mediaType = "application/json"))
+            }
+    )
+    String regenerateStsClientSecret(String participantContextId, SecurityContext securityContext);
+
+    @Operation(description = "Activates or deactivates a ParticipantContext. This operation is idempotent, i.e. activating an already active ParticipantContext is a NOOP. Requires elevated access.",
             operationId = "activateParticipant",
             requestBody = @RequestBody(content = @Content(schema = @Schema(implementation = ParticipantManifest.class), mediaType = "application/json")),
             parameters = {@Parameter(name = "isActive", description = "Whether the participantContext should be activated or deactivated. Defaults to 'false'")},
@@ -99,7 +115,7 @@ public interface ParticipantContextApi {
     )
     void activateParticipant(String participantContextId, boolean isActive);
 
-    @Operation(description = "Delete a ParticipantContext.",
+    @Operation(description = "Delete a ParticipantContext. A participant can only delete its own ParticipantContext, deleting any other requires elevated access.",
             operationId = "deleteParticipant",
             responses = {
                     @ApiResponse(responseCode = "204", description = "The ParticipantContext was deleted successfully"),

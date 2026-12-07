@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
@@ -21,9 +22,9 @@ plugins {
 dependencies {
     api(project(":spi:issuerservice:issuerservice-issuance-spi"))
     api(project(":spi:verifiable-credential-spi"))
+    implementation(project(":protocols:dcp:dcp-issuer:dcp-issuer-spi"))
     implementation(project(":extensions:api:issuer-admin-api:issuer-admin-api-configuration"))
-    implementation(libs.edc.spi.auth)
-    implementation(libs.edc.spi.web)
+    implementation(libs.edc.spi.core)
     implementation(libs.jakarta.rsApi)
     implementation(libs.jakarta.annotation)
 
@@ -35,6 +36,6 @@ dependencies {
 
 edcBuild {
     swagger {
-        apiGroup.set("issuer-admin-api")
+        apiGroup("issuer-admin-api")
     }
 }

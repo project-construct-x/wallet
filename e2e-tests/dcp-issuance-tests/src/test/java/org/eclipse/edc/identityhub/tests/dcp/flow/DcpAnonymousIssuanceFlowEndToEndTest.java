@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
@@ -18,6 +19,7 @@ import io.restassured.http.Header;
 import org.eclipse.edc.identityhub.spi.credential.request.model.HolderRequestState;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VcStatus;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.credentialservice.IdentityHub;
 import org.eclipse.edc.identityhub.tests.fixtures.issuerservice.IssuerService;
 import org.eclipse.edc.issuerservice.spi.holder.model.Holder;
@@ -55,7 +57,6 @@ import static io.restassured.RestAssured.given;
 import static io.restassured.http.ContentType.JSON;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
-import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC1_0_JWT;
 import static org.eclipse.edc.identityhub.tests.dcp.TestData.IH_RUNTIME_NAME;
 import static org.eclipse.edc.identityhub.tests.dcp.TestData.ISSUER_RUNTIME_NAME;
 import static org.mockito.ArgumentMatchers.any;
@@ -75,7 +76,7 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
     protected static final AttestationSourceFactory ATTESTATION_SOURCE_FACTORY = mock();
 
     protected static final Duration TIMEOUT = Duration.ofSeconds(60);
-    protected static final Duration INTERVAL = Duration.ofSeconds(1);
+    protected static final Duration INTERVAL = Duration.ofMillis(100);
 
     abstract static class Tests {
 
@@ -119,20 +120,22 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
             var request = """
                     {
                       "issuerDid": "%s",
-                      "holderPid": "test-request-id",
                       "credentials": [{ "format": "VC1_0_JWT", "id": "membershipCredential-id", "type": "MembershipCredential" }]
                     }
                     """.formatted(issuerDid);
 
-            identityHub.getIdentityEndpoint().baseRequest()
+            var location = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(new Header("x-api-key", participantToken))
                     .body(request)
-                    .post("/v1beta/participants/%s/credentials/request".formatted((PARTICIPANT_ID)))
+                    .post("/v1/participants/%s/credentials/request".formatted((PARTICIPANT_ID)))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(201)
-                    .header("Location", Matchers.endsWith("/credentials/request/test-request-id"));
+                    .header("Location", Matchers.containsString("/credentials/request/"))
+                    .extract().header("Location");
+            // the holderPid is assigned by IdentityHub
+            var requestId = location.substring(location.lastIndexOf('/') + 1);
 
             // wait for the request status to be requested on the holder side
             await().pollInterval(INTERVAL)
@@ -140,7 +143,7 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
                     .untilAsserted(() -> assertThat(identityHub.getCredentialRequestForParticipant(PARTICIPANT_ID)).hasSize(1)
                             .allSatisfy(t -> {
                                 assertThat(t.getState()).isEqualTo(HolderRequestState.ISSUED.code());
-                                assertThat(t.getHolderPid()).isEqualTo("test-request-id");
+                                assertThat(t.getHolderPid()).isEqualTo(requestId);
                             }));
 
             // wait for the issuance process to be delivered on the issuer side
@@ -148,7 +151,7 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
                     .atMost(TIMEOUT)
                     .untilAsserted(() -> assertThat(issuer.getIssuanceProcessesForParticipant(ISSUER_ID)).hasSize(1)
                             .allSatisfy(t -> {
-                                assertThat(t.getHolderPid()).isEqualTo("test-request-id");
+                                assertThat(t.getHolderPid()).isEqualTo(requestId);
                                 assertThat(t.getState()).isEqualTo(IssuanceProcessStates.DELIVERED.code());
                             }));
 
@@ -173,7 +176,7 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
                         assertThat(vc.getIssuerId()).isEqualTo(issuerDid);
                         assertThat(vc.getHolderId()).isEqualTo(participantDid);
                         assertThat(vc.getVerifiableCredential().credential().getCredentialStatus()).hasSize(1)
-                                .allSatisfy(t -> assertThat(t.type()).isEqualTo("BitstringStatusListEntry"));
+                                .allSatisfy(t -> assertThat(t.type()).isEqualTo("StatusList2021Entry"));
                     });
 
             // verify that the status credential on the issuer side is accessible
@@ -204,7 +207,7 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
             var attestationDefinition = AttestationDefinition.Builder.newInstance()
                     .id("attestation-id")
                     .attestationType("Attestation")
-                    .participantContextId(PARTICIPANT_ID)
+                    .participantContextId(ISSUER_ID)
                     .configuration(Map.of())
                     .build();
             attestationDefinitionService.createAttestation(attestationDefinition);
@@ -219,8 +222,8 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
                     .validity(Duration.ofDays(365).toSeconds()) // one year
                     .mapping(mappingDefinition)
                     .rule(new CredentialRuleDefinition("expression", ruleConfiguration))
-                    .participantContextId(PARTICIPANT_ID)
-                    .formatFrom(VC1_0_JWT)
+                    .participantContextId(ISSUER_ID)
+                    .profile("vc11-sl2021/jwt")
                     .build();
 
             credentialDefinitionService.createCredentialDefinition(credentialDefinition);
@@ -259,12 +262,11 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
     @Nested
     @EndToEndTest
     class Postgres extends Tests {
-
+        static final String ISSUER = "issuer";
+        static final String IDENTITY_HUB = "identityhub";
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String ISSUER = "issuer";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension ISSUER_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -275,8 +277,6 @@ public class DcpAnonymousIssuanceFlowEndToEndTest {
                 .paramProvider(IssuerService.class, IssuerService::forContext)
                 .configurationProvider(() -> POSTGRESQL_EXTENSION.configFor(ISSUER).merge(ConfigFactory.fromMap(Map.of("edc.issuance.anonymous.allowed", "true"))))
                 .build();
-        private static final String IDENTITY_HUB = "identityhub";
-
         @Order(1) // must be the first extension to be evaluated since it starts the DB server
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {

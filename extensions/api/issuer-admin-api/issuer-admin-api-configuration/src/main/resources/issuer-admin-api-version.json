@@ -1,8 +1,8 @@
 [
   {
-    "version": "1.0.0-alpha",
-    "urlPath": "/v1beta",
-    "lastUpdated": "2026-06-12T13:00:00Z",
-    "maturity": null
+    "version": "1.2.0",
+    "urlPath": "/v1",
+    "lastUpdated": "2026-12-04T14:50:00Z",
+    "maturity": "stable"
   }
 ]

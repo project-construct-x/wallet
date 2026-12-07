@@ -25,11 +25,11 @@ import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.Response;
 import org.eclipse.edc.iam.decentralizedclaims.spi.model.PresentationQueryMessage;
-import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipantContextService;
-import org.eclipse.edc.identityhub.spi.participantcontext.model.IdentityHubParticipantContext;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.generator.VerifiablePresentationService;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.resolution.CredentialQueryResolver;
+import org.eclipse.edc.identityhub.spi.verifiablecredentials.resolution.QueryFailure;
 import org.eclipse.edc.identityhub.spi.verification.SelfIssuedTokenVerifier;
+import org.eclipse.edc.identityhub.web.BearerTokenReader;
 import org.eclipse.edc.jsonld.spi.JsonLd;
 import org.eclipse.edc.jsonld.spi.JsonLdKeywords;
 import org.eclipse.edc.jsonld.spi.JsonLdNamespace;
@@ -40,7 +40,6 @@ import org.eclipse.edc.spi.result.Result;
 import org.eclipse.edc.transform.spi.TypeTransformerRegistry;
 import org.eclipse.edc.validator.spi.JsonObjectValidatorRegistry;
 import org.eclipse.edc.web.spi.ApiErrorDetail;
-import org.eclipse.edc.web.spi.exception.AuthenticationFailedException;
 import org.eclipse.edc.web.spi.exception.InvalidRequestException;
 import org.eclipse.edc.web.spi.exception.NotAuthorizedException;
 import org.eclipse.edc.web.spi.exception.ValidationFailureException;
@@ -55,12 +54,19 @@ import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 import static org.eclipse.edc.iam.decentralizedclaims.spi.DcpConstants.DSPACE_DCP_NAMESPACE_V_1_0;
 import static org.eclipse.edc.iam.decentralizedclaims.spi.model.PresentationQueryMessage.PRESENTATION_QUERY_MESSAGE_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.DcpConstants.DCP_SCOPE_V_1_0;
-import static org.eclipse.edc.web.spi.exception.ServiceResultHandler.exceptionMapper;
+import static org.eclipse.edc.identityhub.verification.AuthenticationFailures.idTokenVerificationFailed;
 
+/**
+ * Answers {@link PresentationQueryMessage}s on the Presentation API. The requester is authenticated with its
+ * Self-Issued ID token. Of the requested credentials, those that the scopes of that token grant are returned in a
+ * presentation whose audience is the requester. Queries with a presentation definition are answered with 501.
+ */
 @Consumes(APPLICATION_JSON)
 @Produces(APPLICATION_JSON)
 @Path("/v1/participants/{participantContextId}/presentations")
 public class PresentationApiController implements PresentationApi {
+
+    private final BearerTokenReader bearerTokenReader = new BearerTokenReader();
 
     private final JsonObjectValidatorRegistry validatorRegistry;
     private final TypeTransformerRegistry transformerRegistry;
@@ -68,7 +74,6 @@ public class PresentationApiController implements PresentationApi {
     private final SelfIssuedTokenVerifier selfIssuedTokenVerifier;
     private final VerifiablePresentationService verifiablePresentationService;
     private final Monitor monitor;
-    private final IdentityHubParticipantContextService participantContextService;
     private final JsonLd jsonLd;
 
     private final Map<JsonLdNamespace, String> protocols = Map.of(
@@ -76,14 +81,13 @@ public class PresentationApiController implements PresentationApi {
     );
 
     public PresentationApiController(JsonObjectValidatorRegistry validatorRegistry, TypeTransformerRegistry transformerRegistry, CredentialQueryResolver queryResolver,
-                                     SelfIssuedTokenVerifier selfIssuedTokenVerifier, VerifiablePresentationService verifiablePresentationService, Monitor monitor, IdentityHubParticipantContextService participantContextService, JsonLd jsonLd) {
+                                     SelfIssuedTokenVerifier selfIssuedTokenVerifier, VerifiablePresentationService verifiablePresentationService, Monitor monitor, JsonLd jsonLd) {
         this.validatorRegistry = validatorRegistry;
         this.transformerRegistry = transformerRegistry;
         this.queryResolver = queryResolver;
         this.selfIssuedTokenVerifier = selfIssuedTokenVerifier;
         this.verifiablePresentationService = verifiablePresentationService;
         this.monitor = monitor;
-        this.participantContextService = participantContextService;
         this.jsonLd = jsonLd;
     }
 
@@ -91,18 +95,19 @@ public class PresentationApiController implements PresentationApi {
     @POST
     @Path("/query")
     @Override
-    public Response queryPresentation(@PathParam("participantContextId") String participantContextId, JsonObject query, @HeaderParam(AUTHORIZATION) String token) {
-        if (token == null) {
-            throw new AuthenticationFailedException("Authorization header missing");
-        }
+    public Response queryPresentation(@PathParam("participantContextId") String participantContextId, JsonObject query, @HeaderParam(AUTHORIZATION) String authHeader) {
+        var token = bearerTokenReader.read(authHeader);
 
-        if (!token.startsWith("Bearer")) {
-            throw new AuthenticationFailedException("Authorization header must start with 'Bearer'");
-        }
+        // verify and validate the requestor's SI token, before the query is processed. An unknown participant context
+        // fails the verification as well, so that its existence cannot be told from the response
+        var issuerScopes = selfIssuedTokenVerifier.verify(token, participantContextId)
+                .orElseThrow(idTokenVerificationFailed(monitor, "ID token verification failed"));
 
-        token = token.replace("Bearer", "").trim();
-
-        query = jsonLd.expand(query).orElseThrow(InvalidRequestException::new);
+        query = jsonLd.expand(query)
+                .orElseThrow(f -> {
+                    monitor.debug("Presentation query could not be expanded: %s".formatted(f.getFailureDetail()));
+                    return new InvalidRequestException("Invalid JSON-LD");
+                });
 
         var protocol = parseProtocol(query).orElseThrow(InvalidRequestException::new);
 
@@ -117,16 +122,8 @@ public class PresentationApiController implements PresentationApi {
             return notImplemented();
         }
 
-        // verify that the participant actually exists
-        participantContextService.getParticipantContext(participantContextId)
-                .orElseThrow(exceptionMapper(IdentityHubParticipantContext.class, participantContextId));
-
-
-        // verify and validate the requestor's SI token
-        var issuerScopes = selfIssuedTokenVerifier.verify(token, participantContextId).orElseThrow(f -> new AuthenticationFailedException("ID token verification failed: %s".formatted(f.getFailureDetail())));
-
         // query the database
-        var credentials = queryResolver.query(participantContextId, presentationQuery, issuerScopes).orElseThrow(f -> new NotAuthorizedException(f.getFailureDetail()));
+        var credentials = queryResolver.query(participantContextId, presentationQuery, issuerScopes).orElseThrow(this::queryFailed);
 
         // package the credentials in a VP and sign
         var audience = getAudience(token);
@@ -147,6 +144,16 @@ public class PresentationApiController implements PresentationApi {
         } catch (ParseException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * A storage failure is not caused by the request, so it must not be answered like a query that is not permitted.
+     */
+    private EdcException queryFailed(QueryFailure failure) {
+        if (failure.getReason() == QueryFailure.Reason.STORAGE_FAILURE) {
+            return new EdcException("Error querying credentials: %s".formatted(failure.getFailureDetail()));
+        }
+        return new NotAuthorizedException(failure.getFailureDetail());
     }
 
     private Result<DcpProtocol> parseProtocol(JsonObject query) {

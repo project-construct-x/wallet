@@ -18,14 +18,15 @@ plugins {
 
 dependencies {
     api(libs.edc.spi.core)
-    api(libs.edc.spi.transaction)
 
-    implementation(libs.edc.lib.sql)
+    implementation(libs.edc.lib.core)
     implementation(libs.edc.sql.bootstrapper)
     implementation(project(":spi:sts-spi"))
-    implementation(libs.edc.spi.transaction.datasource)
     testImplementation(libs.edc.junit)
     testImplementation(testFixtures(libs.edc.sql.test.fixtures))
+    // needed by the concurrency tests: the standard test fixture auto-commits every statement, so a row is never held by
+    // an open transaction
+    testImplementation(libs.edc.transaction.local)
     testImplementation(testFixtures(project(":spi:sts-spi")))
 
 }

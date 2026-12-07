@@ -17,10 +17,14 @@ package org.eclipse.edc.identityhub.transit;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
+import tools.jackson.databind.annotation.JsonDeserialize;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 
 
+/**
+ * Request body of the {@code keys/<name>/config} endpoint of the Vault Transit secrets engine. Properties that are
+ * {@code null} are not serialized.
+ */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 @JsonDeserialize(builder = TransitKeyConfig.Builder.class)
 public class TransitKeyConfig {

@@ -14,7 +14,6 @@
 
 package org.eclipse.edc.identityhub.store.sql.credentials;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredential;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.VerifiableCredentialContainer;
@@ -30,12 +29,14 @@ import org.eclipse.edc.sql.QueryExecutor;
 import org.eclipse.edc.sql.store.AbstractSqlStore;
 import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
+import tools.jackson.databind.ObjectMapper;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Collection;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.spi.result.StoreResult.alreadyExists;
@@ -50,8 +51,8 @@ public class SqlCredentialStore extends AbstractSqlStore implements CredentialSt
     private final CredentialStoreStatements statements;
 
     public SqlCredentialStore(DataSourceRegistry dataSourceRegistry, String dataSourceName, TransactionContext transactionContext,
-                              ObjectMapper objectMapper, QueryExecutor queryExecutor, CredentialStoreStatements statements) {
-        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapper, queryExecutor);
+                              Supplier<ObjectMapper> objectMapperSupplier, QueryExecutor queryExecutor, CredentialStoreStatements statements) {
+        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapperSupplier, queryExecutor);
         this.statements = statements;
     }
 
@@ -60,12 +61,12 @@ public class SqlCredentialStore extends AbstractSqlStore implements CredentialSt
         var id = credentialResource.getId();
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, id) != null) {
+                if (findByIdInternal(connection, credentialResource.getParticipantContextId(), id) != null) {
                     return alreadyExists(alreadyExistsErrorMessage(id));
                 }
 
                 var stmt = statements.getInsertTemplate();
-                queryExecutor.execute(connection, stmt, credentialResource.getId(),
+                var inserted = queryExecutor.execute(connection, stmt, credentialResource.getId(),
                         credentialResource.getTimestamp(),
                         credentialResource.getIssuerId(),
                         credentialResource.getHolderId(),
@@ -78,6 +79,9 @@ public class SqlCredentialStore extends AbstractSqlStore implements CredentialSt
                         toJson(credentialResource.getVerifiableCredential().credential()),
                         credentialResource.getParticipantContextId(),
                         credentialResource.getUsage().toString());
+                if (inserted == 0) {
+                    return alreadyExists(alreadyExistsErrorMessage(id));
+                }
                 return success();
 
             } catch (SQLException e) {
@@ -99,16 +103,26 @@ public class SqlCredentialStore extends AbstractSqlStore implements CredentialSt
     }
 
     @Override
-    public StoreResult<Void> update(VerifiableCredentialResource credentialResource) {
-        var id = credentialResource.getId();
-
-        Objects.requireNonNull(credentialResource);
-        Objects.requireNonNull(id);
+    public StoreResult<Collection<VerifiableCredentialResource>> queryForUpdate(QuerySpec querySpec) {
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, id) != null) {
+                var query = statements.createQuery(querySpec).forUpdate();
+                return success(queryExecutor.query(connection, true, this::mapResultSet, query.getQueryAsString(), query.getParameters()).toList());
+            } catch (SQLException e) {
+                throw new EdcPersistenceException(e);
+            }
+        });
+    }
+
+    @Override
+    public StoreResult<Void> update(VerifiableCredentialResource credentialResource) {
+        Objects.requireNonNull(credentialResource);
+        var id = Objects.requireNonNull(credentialResource.getId());
+        var participantContextId = credentialResource.getParticipantContextId();
+        return transactionContext.execute(() -> {
+            try (var connection = getConnection()) {
+                if (findByIdInternal(connection, participantContextId, id) != null) {
                     queryExecutor.execute(connection, statements.getUpdateTemplate(),
-                            id,
                             credentialResource.getTimestamp(),
                             credentialResource.getIssuerId(),
                             credentialResource.getHolderId(),
@@ -119,8 +133,8 @@ public class SqlCredentialStore extends AbstractSqlStore implements CredentialSt
                             credentialResource.getVerifiableCredential().format().ordinal(),
                             credentialResource.getVerifiableCredential().rawVc(),
                             toJson(credentialResource.getVerifiableCredential().credential()),
-                            credentialResource.getParticipantContextId(),
                             credentialResource.getUsage().toString(),
+                            participantContextId,
                             id);
                     return StoreResult.success();
                 }
@@ -132,13 +146,13 @@ public class SqlCredentialStore extends AbstractSqlStore implements CredentialSt
     }
 
     @Override
-    public StoreResult<Void> deleteById(String id) {
+    public StoreResult<Void> deleteById(String participantContextId, String id) {
         Objects.requireNonNull(id);
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, id) != null) {
+                if (findByIdInternal(connection, participantContextId, id) != null) {
                     var stmt = statements.getDeleteByIdTemplate();
-                    queryExecutor.execute(connection, stmt, id);
+                    queryExecutor.execute(connection, stmt, participantContextId, id);
                     return success();
                 }
                 return StoreResult.notFound(notFoundErrorMessage(id));
@@ -149,11 +163,11 @@ public class SqlCredentialStore extends AbstractSqlStore implements CredentialSt
     }
 
     @Override
-    public StoreResult<VerifiableCredentialResource> findById(String credentialId) {
+    public StoreResult<VerifiableCredentialResource> findById(String participantContextId, String credentialId) {
         Objects.requireNonNull(credentialId);
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                return ofNullable(findByIdInternal(connection, credentialId))
+                return ofNullable(findByIdInternal(connection, participantContextId, credentialId))
                         .map(StoreResult::success)
                         .orElseGet(() -> StoreResult.notFound(notFoundErrorMessage(credentialId)));
             } catch (SQLException e) {
@@ -162,10 +176,10 @@ public class SqlCredentialStore extends AbstractSqlStore implements CredentialSt
         });
     }
 
-    private VerifiableCredentialResource findByIdInternal(Connection connection, String id) {
+    private VerifiableCredentialResource findByIdInternal(Connection connection, String participantContextId, String id) {
         return transactionContext.execute(() -> {
             var stmt = statements.getFindByIdTemplate();
-            return queryExecutor.single(connection, false, this::mapResultSet, stmt, id);
+            return queryExecutor.single(connection, false, this::mapResultSet, stmt, participantContextId, id);
         });
     }
 

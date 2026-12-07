@@ -44,9 +44,15 @@ import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantResource.filterByParticipantContextId;
 import static org.eclipse.edc.web.spi.exception.ServiceResultHandler.exceptionMapper;
 
+/**
+ * Serves the {@link IssuerCredentialsAdminApi} under {@code /v1/participants/{participantContextId}/credentials}. The
+ * endpoints require the {@code issuer-admin-api:credentials:read} or {@code issuer-admin-api:credentials:write} scope,
+ * and access to the credentials of that participant context, or to the holder of a credential offer, is authorized by
+ * the {@link AuthorizationService}. Suspending and resuming a credential are not implemented and answer with HTTP 501.
+ */
 @Consumes(APPLICATION_JSON)
 @Produces(APPLICATION_JSON)
-@Path(Versions.UNSTABLE + "/participants/{participantContextId}/credentials")
+@Path(Versions.STABLE + "/participants/{participantContextId}/credentials")
 public class IssuerCredentialsAdminApiController implements IssuerCredentialsAdminApi {
 
     private final AuthorizationService authorizationService;
@@ -81,7 +87,7 @@ public class IssuerCredentialsAdminApiController implements IssuerCredentialsAdm
     @Override
     public void revokeCredential(@PathParam("participantContextId") String participantContextId, @PathParam("credentialId") String credentialId, @Context SecurityContext context) {
         authorizationService.authorize(context, participantContextId, credentialId, VerifiableCredentialResource.class)
-                .compose(u -> credentialStatusService.revokeCredential(credentialId))
+                .compose(u -> credentialStatusService.revokeCredential(participantContextId, credentialId))
                 .orElseThrow(exceptionMapper(VerifiableCredential.class, credentialId));
     }
 
@@ -107,7 +113,7 @@ public class IssuerCredentialsAdminApiController implements IssuerCredentialsAdm
     @Override
     public CredentialStatusResponse checkRevocationStatus(@PathParam("participantContextId") String participantContextId, @PathParam("credentialId") String credentialId, @Context SecurityContext context) {
         return authorizationService.authorize(context, participantContextId, credentialId, VerifiableCredentialResource.class)
-                .compose(u -> credentialStatusService.getCredentialStatus(credentialId))
+                .compose(u -> credentialStatusService.getCredentialStatus(participantContextId, credentialId))
                 .map(status -> new CredentialStatusResponse(credentialId, status, null))
                 .orElseThrow(exceptionMapper(VerifiableCredential.class, credentialId));
     }
@@ -123,7 +129,7 @@ public class IssuerCredentialsAdminApiController implements IssuerCredentialsAdm
         var result = authorizationService.authorize(context, decodedParticipantContextId, holderId, Holder.class);
         result.orElseThrow(exceptionMapper(Holder.class, holderId));
 
-        credentialOfferService.sendCredentialOffer(decodedParticipantContextId, holderId, credentialOffer.credentials())
+        credentialOfferService.sendCredentialOffer(decodedParticipantContextId, holderId, credentialOffer.credentials(), credentialOffer.offerReason())
                 .orElseThrow(InvalidRequestException::new);
     }
 

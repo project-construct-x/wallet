@@ -14,7 +14,6 @@
 
 package org.eclipse.edc.api.iam.decentralizedclaims.sts;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.eclipse.edc.identityhub.spi.webcontext.IdentityHubApiContext;
 import org.eclipse.edc.runtime.metamodel.annotation.Configuration;
 import org.eclipse.edc.runtime.metamodel.annotation.Extension;
@@ -22,17 +21,25 @@ import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Setting;
 import org.eclipse.edc.runtime.metamodel.annotation.Settings;
 import org.eclipse.edc.spi.EdcException;
+import org.eclipse.edc.spi.monitor.Monitor;
 import org.eclipse.edc.spi.system.ServiceExtension;
 import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.spi.system.apiversion.ApiVersionService;
 import org.eclipse.edc.spi.system.apiversion.VersionRecord;
 import org.eclipse.edc.spi.types.TypeManager;
+import org.eclipse.edc.web.jetty.JettyService;
 import org.eclipse.edc.web.spi.configuration.PortMapping;
 import org.eclipse.edc.web.spi.configuration.PortMappingRegistry;
+import tools.jackson.databind.DeserializationFeature;
 
 import java.io.IOException;
 import java.util.stream.Stream;
 
+/**
+ * Configures the {@link IdentityHubApiContext#STS} web context from the {@code web.http.sts.*} settings: registers its
+ * port mapping, binds it to the configured host, if any, and registers the versions of the STS API with the
+ * {@link ApiVersionService}.
+ */
 @Extension(value = StsApiConfigurationExtension.NAME)
 public class StsApiConfigurationExtension implements ServiceExtension {
 
@@ -50,6 +57,8 @@ public class StsApiConfigurationExtension implements ServiceExtension {
     private TypeManager typeManager;
     @Inject
     private ApiVersionService apiVersionService;
+    @Inject(required = false)
+    private JettyService jettyService;
 
     @Override
     public String name() {
@@ -59,7 +68,23 @@ public class StsApiConfigurationExtension implements ServiceExtension {
     @Override
     public void initialize(ServiceExtensionContext context) {
         portMappingRegistry.register(new PortMapping(IdentityHubApiContext.STS, apiConfiguration.port(), apiConfiguration.path()));
+        bindHost(apiConfiguration.host(), context.getMonitor());
         registerVersionInfo(getClass().getClassLoader());
+    }
+
+    private void bindHost(String host, Monitor monitor) {
+        if (host == null) {
+            return;
+        }
+        if (jettyService == null) {
+            monitor.warning("The %s API cannot be bound to host '%s', because the runtime does not use Jetty. It listens on all network interfaces.".formatted(IdentityHubApiContext.STS, host));
+            return;
+        }
+        jettyService.addConnectorConfigurationCallback(connector -> {
+            if (IdentityHubApiContext.STS.equals(connector.getName())) {
+                connector.setHost(host);
+            }
+        });
     }
 
     private void registerVersionInfo(ClassLoader resourceClassLoader) {
@@ -68,8 +93,9 @@ public class StsApiConfigurationExtension implements ServiceExtension {
                 throw new EdcException("Version file not found or not readable.");
             }
             Stream.of(typeManager.getMapper()
-                            .enable(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
-                            .readValue(versionContent, VersionRecord[].class))
+                            .readerFor(VersionRecord[].class)
+                            .with(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
+                            .<VersionRecord[]>readValue(versionContent))
                     .forEach(vr -> apiVersionService.addRecord(IdentityHubApiContext.STS, vr));
         } catch (IOException e) {
             throw new EdcException(e);
@@ -81,7 +107,10 @@ public class StsApiConfigurationExtension implements ServiceExtension {
             @Setting(key = "web.http." + IdentityHubApiContext.STS + ".port", description = "Port for " + IdentityHubApiContext.STS + " api context", defaultValue = DEFAULT_STS_PORT + "")
             int port,
             @Setting(key = "web.http." + IdentityHubApiContext.STS + ".path", description = "Path for " + IdentityHubApiContext.STS + " api context", defaultValue = DEFAULT_STS_PATH)
-            String path
+            String path,
+            @Setting(key = "web.http." + IdentityHubApiContext.STS + ".host", required = false,
+                    description = "Host name or IP address of the network interface the " + IdentityHubApiContext.STS + " api context listens on. Listens on all interfaces if not set.")
+            String host
     ) {
 
     }

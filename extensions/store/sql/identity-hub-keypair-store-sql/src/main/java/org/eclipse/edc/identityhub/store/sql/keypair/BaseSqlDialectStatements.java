@@ -20,11 +20,16 @@ import org.eclipse.edc.sql.translation.PostgresqlOperatorTranslator;
 import org.eclipse.edc.sql.translation.SqlQueryStatement;
 
 import static java.lang.String.format;
+import static org.eclipse.edc.sql.statement.SqlExecuteStatement.equalTo;
 
+/**
+ * Builds the SQL templates of the {@link KeyPairResourceStoreStatements} from its table and column names. The insert uses
+ * {@code ON CONFLICT DO NOTHING}. Queries are translated with the {@link KeyPairResourceMapping}.
+ */
 public class BaseSqlDialectStatements implements KeyPairResourceStoreStatements {
     @Override
     public String getInsertTemplate() {
-        return executeStatement()
+        var insert = executeStatement()
                 .column(getIdColumn())
                 .column(getParticipantContextIdColumn())
                 .column(getTimestampColumn())
@@ -35,17 +40,20 @@ public class BaseSqlDialectStatements implements KeyPairResourceStoreStatements 
                 .column(getRotationDurationColumn())
                 .column(getSerializedPublicKeyColumn())
                 .column(getPrivateKeyAliasColumn())
+                .column(getPrivateKeyManagedColumn())
                 .column(getStateColumn())
                 .column(getKeyContextColumn())
                 .column(getUsageColumn())
                 .insertInto(getTableName());
+        // a row that conflicts with an existing one is not inserted. Unlike a failed statement, this does not abort the
+        // surrounding transaction
+        return insert.replaceFirst(";\\s*$", "") + " ON CONFLICT DO NOTHING;";
     }
 
     @Override
     public String getUpdateTemplate() {
+        // the owner of a key pair never changes, so a key pair of another participant context is not updated
         return executeStatement()
-                .column(getIdColumn())
-                .column(getParticipantContextIdColumn())
                 .column(getTimestampColumn())
                 .column(getKeyIdColumn())
                 .column(getGroupNameColumn())
@@ -54,10 +62,11 @@ public class BaseSqlDialectStatements implements KeyPairResourceStoreStatements 
                 .column(getRotationDurationColumn())
                 .column(getSerializedPublicKeyColumn())
                 .column(getPrivateKeyAliasColumn())
+                .column(getPrivateKeyManagedColumn())
                 .column(getStateColumn())
                 .column(getKeyContextColumn())
                 .column(getUsageColumn())
-                .update(getTableName(), getIdColumn());
+                .update(getTableName(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override

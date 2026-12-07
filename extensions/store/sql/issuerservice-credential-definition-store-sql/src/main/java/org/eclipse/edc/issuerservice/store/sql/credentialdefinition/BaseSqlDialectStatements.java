@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
@@ -20,7 +21,12 @@ import org.eclipse.edc.sql.translation.PostgresqlOperatorTranslator;
 import org.eclipse.edc.sql.translation.SqlQueryStatement;
 
 import static java.lang.String.format;
+import static org.eclipse.edc.sql.statement.SqlExecuteStatement.equalTo;
 
+/**
+ * Builds the SQL templates of the {@link CredentialDefinitionStoreStatements} from its table and column names. The insert
+ * uses {@code ON CONFLICT DO NOTHING}. Queries are translated with the {@link CredentialDefinitionMapping}.
+ */
 public class BaseSqlDialectStatements implements CredentialDefinitionStoreStatements {
 
     protected final PostgresqlOperatorTranslator operatorTranslator;
@@ -31,7 +37,7 @@ public class BaseSqlDialectStatements implements CredentialDefinitionStoreStatem
 
     @Override
     public String getInsertTemplate() {
-        return executeStatement()
+        var insert = executeStatement()
                 .column(getIdColumn())
                 .column(getParticipantContextIdColumn())
                 .column(getCredentialTypeColumn())
@@ -40,12 +46,16 @@ public class BaseSqlDialectStatements implements CredentialDefinitionStoreStatem
                 .jsonColumn(getMappingsColumn())
                 .jsonColumn(getJsonSchemaColumn())
                 .jsonColumn(getAdditionalContextColumn())
+                .jsonColumn(getPrivatePropertiesColumn())
                 .column(getJsonSchemaUrlColumn())
                 .column(getValidityColumn())
-                .column(getFormatsColumn())
+                .column(getProfileColumn())
                 .column(getCreateTimestampColumn())
                 .column(getLastModifiedTimestampColumn())
                 .insertInto(getCredentialDefinitionTable());
+        // a row that conflicts with an existing one is not inserted. Unlike a failed statement, this does not abort the
+        // surrounding transaction
+        return insert.replaceFirst(";\\s*$", "") + " ON CONFLICT DO NOTHING;";
     }
 
     @Override
@@ -57,21 +67,22 @@ public class BaseSqlDialectStatements implements CredentialDefinitionStoreStatem
                 .jsonColumn(getMappingsColumn())
                 .jsonColumn(getJsonSchemaColumn())
                 .jsonColumn(getAdditionalContextColumn())
+                .jsonColumn(getPrivatePropertiesColumn())
                 .column(getJsonSchemaUrlColumn())
                 .column(getValidityColumn())
-                .column(getFormatsColumn())
+                .column(getProfileColumn())
                 .column(getLastModifiedTimestampColumn())
-                .update(getCredentialDefinitionTable(), getIdColumn());
+                .update(getCredentialDefinitionTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override
     public String getDeleteByIdTemplate() {
-        return executeStatement().delete(getCredentialDefinitionTable(), getIdColumn());
+        return executeStatement().delete(getCredentialDefinitionTable(), equalTo(getParticipantContextIdColumn()), equalTo(getIdColumn()));
     }
 
     @Override
     public String getFindByIdTemplate() {
-        return format("SELECT * FROM %s WHERE %s = ?", getCredentialDefinitionTable(), getIdColumn());
+        return format("SELECT * FROM %s WHERE %s = ? AND %s = ?", getCredentialDefinitionTable(), getParticipantContextIdColumn(), getIdColumn());
 
     }
 

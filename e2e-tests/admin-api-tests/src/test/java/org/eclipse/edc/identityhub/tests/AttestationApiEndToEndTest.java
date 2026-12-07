@@ -18,6 +18,7 @@ import io.restassured.http.Header;
 import org.eclipse.edc.api.authentication.OauthServerEndToEndExtension;
 import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipantContextService;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.issuerservice.IssuerService;
 import org.eclipse.edc.issuerservice.spi.holder.model.Holder;
 import org.eclipse.edc.issuerservice.spi.holder.store.HolderStore;
@@ -50,6 +51,7 @@ import static org.eclipse.edc.identityhub.tests.TestData.ISSUER_RUNTIME_NAME;
 import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.authorizeOauth2;
 import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.authorizeTokenBased;
 import static org.eclipse.edc.junit.assertions.AbstractResultAssert.assertThat;
+import static org.eclipse.edc.spi.query.Criterion.criterion;
 import static org.hamcrest.Matchers.equalTo;
 
 @SuppressWarnings("JUnitMalformedDeclaration")
@@ -68,13 +70,13 @@ public class AttestationApiEndToEndTest {
 
         @AfterEach
         void teardown(AttestationDefinitionStore store, HolderStore holderStore, IdentityHubParticipantContextService pcService) {
-            store.query(QuerySpec.max()).getContent()
-                    .forEach(att -> store.deleteById(att.getId()));
+            store.query(QuerySpec.none()).getContent()
+                    .forEach(att -> store.deleteById(att.getParticipantContextId(), att.getId()));
 
-            holderStore.query(QuerySpec.max()).getContent()
-                    .forEach(participant -> holderStore.deleteById(participant.getHolderId()));
+            holderStore.query(QuerySpec.none()).getContent()
+                    .forEach(participant -> holderStore.deleteById(participant.getParticipantContextId(), participant.getHolderId()));
 
-            pcService.query(QuerySpec.max()).getContent()
+            pcService.query(QuerySpec.none()).getContent()
                     .forEach(pc -> pcService.deleteParticipantContext(pc.getParticipantContextId()).getContent());
         }
 
@@ -84,12 +86,12 @@ public class AttestationApiEndToEndTest {
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuerService))
                     .body(createAttestationDefinition("test-id", "test-type", Map.of("foo", "bar")))
-                    .post("/v1beta/participants/%s/attestations".formatted(USER))
+                    .post("/v1/participants/%s/attestations".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(201);
 
-            assertThat(store.resolveDefinition("test-id")).isNotNull();
+            assertThat(store.resolveDefinition(USER, "test-id")).isNotNull();
         }
 
         @Test
@@ -99,7 +101,7 @@ public class AttestationApiEndToEndTest {
                     .contentType(JSON)
                     .header(authorizeUser("anotherUser", issuer))
                     .body(createAttestationDefinition("test-id", "test-type", Map.of("foo", "bar")))
-                    .post("/v1beta/participants/%s/attestations".formatted(USER))
+                    .post("/v1/participants/%s/attestations".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
@@ -113,7 +115,7 @@ public class AttestationApiEndToEndTest {
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
                     .body(createAttestationDefinition("test-id", "test-failure-type", Map.of("foo", "bar")))
-                    .post("/v1beta/participants/%s/attestations".formatted(USER))
+                    .post("/v1/participants/%s/attestations".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(400);
@@ -137,16 +139,15 @@ public class AttestationApiEndToEndTest {
             store.create(attestation2);
             store.create(attestation3);
 
-            //query by attestation type
             issuer.getAdminEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(USER, issuer))
                     .body(QuerySpec.Builder.newInstance()
                             .sortField("id")
                             .sortOrder(SortOrder.ASC)
-                            .filter(new Criterion("attestationType", "=", "test-type"))
+                            .filter(criterion("attestationType", "=", "test-type"))
                             .build())
-                    .post("/v1beta/participants/%s/attestations/query".formatted(USER))
+                    .post("/v1/participants/%s/attestations/query".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -173,7 +174,7 @@ public class AttestationApiEndToEndTest {
                             .sortOrder(SortOrder.ASC)
                             .filter(new Criterion("attestationType", "=", "test-type"))
                             .build())
-                    .post("/v1beta/participants/%s/attestations/query".formatted(USER))
+                    .post("/v1/participants/%s/attestations/query".formatted(USER))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -229,12 +230,11 @@ public class AttestationApiEndToEndTest {
     @PostgresqlIntegrationTest
     class Postgres extends Tests {
 
+        static final String ISSUER = "issuer";
+
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-
-        private static final String ISSUER = "issuer";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
@@ -262,7 +262,7 @@ public class AttestationApiEndToEndTest {
     @Nested
     @EndToEndTest
     class InMemoryOauth2 extends Tests {
-        private static final String ISSUER = "issuer";
+        static final String ISSUER = "issuer";
 
         @Order(0)
         @RegisterExtension
@@ -281,6 +281,7 @@ public class AttestationApiEndToEndTest {
                 .paramProvider(IssuerService.class, IssuerService::forContext)
                 .build();
 
+
         @Override
         protected Header authorizeUser(String participantContextId, IssuerService issuerService) {
             return authorizeOauth2(participantContextId, issuerService, OAUTH_2_EXTENSION.getAuthServer());
@@ -290,10 +291,8 @@ public class AttestationApiEndToEndTest {
     @Nested
     @PostgresqlIntegrationTest
     class PostgresOauth2 extends Tests {
-        @Order(0)
-        @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String ISSUER = "issuer";
+
+        static final String ISSUER = "issuer";
 
         @Order(0)
         @RegisterExtension
@@ -301,6 +300,10 @@ public class AttestationApiEndToEndTest {
                 .issuer(ISSUER)
                 .signingKeyId("signing-key-id")
                 .build();
+
+        @Order(0)
+        @RegisterExtension
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension ISSUER_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -317,6 +320,7 @@ public class AttestationApiEndToEndTest {
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(ISSUER);
         };
+
 
         @Override
         protected Header authorizeUser(String participantContextId, IssuerService issuerService) {

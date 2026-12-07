@@ -79,7 +79,7 @@ class IssuerAttestationAdminApiControllerTest extends RestControllerTestBase {
 
     @Test
     void deleteAttestationDefinition() {
-        when(attestationDefinitionService.deleteAttestation(anyString()))
+        when(attestationDefinitionService.deleteAttestation(anyString(), anyString()))
                 .thenReturn(ServiceResult.success());
 
         baseRequest()
@@ -91,7 +91,7 @@ class IssuerAttestationAdminApiControllerTest extends RestControllerTestBase {
 
     @Test
     void deleteAttestationDefinition_whenNotFound_expect404() {
-        when(attestationDefinitionService.deleteAttestation(anyString()))
+        when(attestationDefinitionService.deleteAttestation(anyString(), anyString()))
                 .thenReturn(ServiceResult.notFound("foo"));
 
         baseRequest()
@@ -108,7 +108,7 @@ class IssuerAttestationAdminApiControllerTest extends RestControllerTestBase {
         );
         when(attestationDefinitionService.queryAttestations(any()))
                 .thenReturn(ServiceResult.success(definitions));
-        var query = QuerySpec.max();
+        var query = QuerySpec.none();
         var attestationDefs = baseRequest()
                 .body(query)
                 .post("/query")
@@ -124,7 +124,7 @@ class IssuerAttestationAdminApiControllerTest extends RestControllerTestBase {
 
         when(attestationDefinitionService.queryAttestations(any()))
                 .thenReturn(ServiceResult.success(List.of()));
-        var query = QuerySpec.max();
+        var query = QuerySpec.none();
         var attestationDefs = baseRequest()
                 .body(query)
                 .post("/query")
@@ -140,7 +140,7 @@ class IssuerAttestationAdminApiControllerTest extends RestControllerTestBase {
         when(attestationDefinitionService.queryAttestations(any()))
                 .thenReturn(ServiceResult.badRequest("foo"));
 
-        var query = QuerySpec.max();
+        var query = QuerySpec.none();
         baseRequest()
                 .body(query)
                 .post("/query")
@@ -156,7 +156,7 @@ class IssuerAttestationAdminApiControllerTest extends RestControllerTestBase {
     private RequestSpecification baseRequest() {
         return given()
                 .contentType("application/json")
-                .baseUri("http://localhost:" + port + Versions.UNSTABLE + "/participants/%s/attestations".formatted(PARTICIPANT_ID))
+                .baseUri("http://localhost:" + port + Versions.STABLE + "/participants/%s/attestations".formatted(PARTICIPANT_ID))
                 .when();
     }
 

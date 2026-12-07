@@ -8,8 +8,9 @@ dependencies {
     api(project(":spi:verifiable-credential-spi"))
     implementation(project(":extensions:api:identity-api:identity-api-configuration"))
     implementation(project(":extensions:api:identity-api:validators:verifiable-credential-validators"))
-    implementation(libs.edc.spi.web)
-    implementation(libs.edc.lib.util) // StringUtils
+    implementation(libs.edc.spi.core)
+    implementation(project(":core:lib:common-lib")) // QueryPages
+    implementation(libs.edc.lib.core) // StringUtils
     implementation(libs.jakarta.rsApi)
     implementation(libs.jakarta.annotation)
 
@@ -20,6 +21,6 @@ dependencies {
 
 edcBuild {
     swagger {
-        apiGroup.set("identity-api")
+        apiGroup("identity-api")
     }
 }

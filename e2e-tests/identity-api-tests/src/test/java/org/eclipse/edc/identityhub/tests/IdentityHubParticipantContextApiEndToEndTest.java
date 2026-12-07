@@ -16,9 +16,14 @@ package org.eclipse.edc.identityhub.tests;
 
 import io.restassured.http.ContentType;
 import io.restassured.http.Header;
+import io.restassured.response.ValidatableResponse;
 import org.eclipse.edc.api.authentication.OauthServerEndToEndExtension;
 import org.eclipse.edc.iam.decentralizedclaims.sts.spi.store.StsAccountStore;
 import org.eclipse.edc.iam.did.spi.document.DidDocument;
+import org.eclipse.edc.iam.did.spi.document.Service;
+import org.eclipse.edc.identityhub.spi.credential.request.model.HolderCredentialRequest;
+import org.eclipse.edc.identityhub.spi.credential.request.model.HolderRequestState;
+import org.eclipse.edc.identityhub.spi.credential.request.store.HolderCredentialRequestStore;
 import org.eclipse.edc.identityhub.spi.did.DidConstants;
 import org.eclipse.edc.identityhub.spi.did.DidDocumentPublisher;
 import org.eclipse.edc.identityhub.spi.did.DidDocumentPublisherRegistry;
@@ -33,7 +38,11 @@ import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipant
 import org.eclipse.edc.identityhub.spi.participantcontext.events.ParticipantContextCreated;
 import org.eclipse.edc.identityhub.spi.participantcontext.events.ParticipantContextUpdated;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.IdentityHubParticipantContext;
+import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.CredentialOffer;
+import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.CredentialOfferStatus;
+import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialOfferStore;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.credentialservice.IdentityHub;
 import org.eclipse.edc.junit.annotations.EndToEndTest;
 import org.eclipse.edc.junit.annotations.PostgresqlIntegrationTest;
@@ -54,6 +63,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.BeforeAllCallback;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
@@ -69,12 +79,17 @@ import static org.eclipse.edc.identityhub.spi.participantcontext.StsAccountProvi
 import static org.eclipse.edc.identityhub.tests.fixtures.TestData.IH_RUNTIME_NAME;
 import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.authorizeOauth2;
 import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.authorizeTokenBased;
+import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.createCredential;
 import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.createKeyDescriptor;
 import static org.eclipse.edc.identityhub.tests.fixtures.TestFunctions.createNewParticipant;
 import static org.eclipse.edc.identityhub.tests.fixtures.common.AbstractIdentityHub.SUPER_USER;
+import static org.eclipse.edc.participantcontext.spi.types.ParticipantResource.queryByParticipantContextId;
 import static org.hamcrest.Matchers.anyOf;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
@@ -93,15 +108,15 @@ public class IdentityHubParticipantContextApiEndToEndTest {
         void tearDown(IdentityHubParticipantContextService pcService, DidResourceStore didResourceStore, KeyPairResourceStore keyPairResourceStore, StsAccountStore accountStore) {
             // purge all users, dids, keypairs
 
-            pcService.query(QuerySpec.max()).getContent()
+            pcService.query(QuerySpec.none()).getContent()
                     .forEach(pc -> pcService.deleteParticipantContext(pc.getParticipantContextId()).getContent());
 
-            didResourceStore.query(QuerySpec.max()).forEach(dr -> didResourceStore.deleteById(dr.getDid()).getContent());
+            didResourceStore.query(QuerySpec.none()).forEach(dr -> didResourceStore.deleteById(dr.getDid()).getContent());
 
-            keyPairResourceStore.query(QuerySpec.max()).getContent()
+            keyPairResourceStore.query(QuerySpec.none()).getContent()
                     .forEach(kpr -> keyPairResourceStore.deleteById(kpr.getId()).getContent());
 
-            accountStore.findAll(QuerySpec.max())
+            accountStore.findAll(QuerySpec.none())
                     .forEach(sts -> accountStore.deleteById(sts.getId()).getContent());
         }
 
@@ -111,7 +126,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
 
             var su = identityHub.getIdentityEndpoint().baseRequest()
                     .header(apikey)
-                    .get("/v1beta/participants/" + SUPER_USER)
+                    .get("/v1/participants/" + SUPER_USER)
                     .then()
                     .statusCode(200)
                     .extract().body().as(IdentityHubParticipantContext.class);
@@ -141,7 +156,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .header(userAuth)
                     .contentType(ContentType.JSON)
-                    .get("/v1beta/participants/" + user2)
+                    .get("/v1/participants/" + user2)
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
@@ -158,7 +173,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifError()
                     .statusCode(anyOf(equalTo(200), equalTo(204)))
@@ -173,17 +188,125 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .allSatisfy(dd -> assertThat(dd.getVerificationMethod()).hasSize(1));
         }
 
+
+        @ParameterizedTest(name = "key ID: {0}")
+        @ValueSource(strings = {"key-1", "did:web:someone-else#key-1", "did:web:key-id-check", "did:web:key-id-check#", "did:web:key-id-check#key 1"})
+        void createNewUser_whenKeyIdNotDidUrlOfParticipant_expect400(String keyId, IdentityHub identityHub) {
+            var did = "did:web:key-id-check";
+            var manifest = createNewParticipant(did)
+                    .keys(Set.of(createKeyDescriptor(did).keyId(keyId).build()))
+                    .build();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .body(manifest)
+                    .post("/v1/participants/")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400)
+                    .body(containsString("must be a DID URL of the participant's DID"));
+        }
+
+        @Test
+        void createNewUser_whenServiceEndpointIdNotUri_expect400(IdentityHub identityHub) {
+            var manifest = createNewParticipant()
+                    .serviceEndpoints(Set.of(new Service("credential-service", "CredentialService", "https://test.com/credentials")))
+                    .build();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .body(manifest)
+                    .post("/v1/participants/")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400)
+                    .body(containsString("must be a URI"));
+        }
+
+        @Test
+        void createNewUser_whenServiceEndpointIdsNotUnique_expect400(IdentityHub identityHub) {
+            var did = "did:web:duplicate-services";
+            var manifest = createNewParticipant(did)
+                    .serviceEndpoints(Set.of(
+                            new Service(did + "#service", "CredentialService", "https://test.com/credentials"),
+                            new Service(did + "#service", "IssuerService", "https://test.com/issuance")))
+                    .build();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .body(manifest)
+                    .post("/v1/participants/")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400)
+                    .body(containsString("is used by more than one service endpoint"));
+        }
+
+        @Test
+        void createNewUser_skipStsClientProvisioning(IdentityHub identityHub, EventRouter router) {
+            var subscriber = mock(EventSubscriber.class);
+            router.registerSync(ParticipantContextCreated.class, subscriber);
+
+            var manifest = createNewParticipant().provisionStsAccount(false).build();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .body(manifest)
+                    .post("/v1/participants/")
+                    .then()
+                    .log().ifError()
+                    .statusCode(anyOf(equalTo(200), equalTo(204)))
+                    .body("clientId", nullValue())
+                    .body("apiKey", notNullValue())
+                    .body("clientSecret", nullValue());
+
+            verify(subscriber).on(argThat(env -> ((ParticipantContextCreated) env.getPayload()).getParticipantContextId().equals(manifest.getParticipantContextId())));
+
+            assertThat(identityHub.getKeyPairsForParticipant(manifest.getParticipantContextId())).hasSize(1);
+            assertThat(identityHub.getDidForParticipant(manifest.getParticipantContextId())).hasSize(1)
+                    .allSatisfy(dd -> assertThat(dd.getVerificationMethod()).hasSize(1));
+        }
+
+
+        @Test
+        void createNewUser_skipApiKeyProvisioning(IdentityHub identityHub, EventRouter router) {
+            var subscriber = mock(EventSubscriber.class);
+            router.registerSync(ParticipantContextCreated.class, subscriber);
+
+            var manifest = createNewParticipant().provisionApiKey(false).build();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .body(manifest)
+                    .post("/v1/participants/")
+                    .then()
+                    .log().ifError()
+                    .statusCode(anyOf(equalTo(200), equalTo(204)))
+                    .body("apiKey", nullValue());
+
+            verify(subscriber).on(argThat(env -> ((ParticipantContextCreated) env.getPayload()).getParticipantContextId().equals(manifest.getParticipantContextId())));
+
+            assertThat(identityHub.getKeyPairsForParticipant(manifest.getParticipantContextId())).hasSize(1);
+            assertThat(identityHub.getDidForParticipant(manifest.getParticipantContextId())).hasSize(1)
+                    .allSatisfy(dd -> assertThat(dd.getVerificationMethod()).hasSize(1));
+        }
+
+
         @Test
         void createNewUser_whenKeyPairActive(IdentityHub identityHub, EventRouter router) {
             var subscriber = mock(EventSubscriber.class);
             router.registerSync(ParticipantContextCreated.class, subscriber);
 
             var participantId = UUID.randomUUID().toString();
-            var manifest = createNewParticipant()
+            var manifest = createNewParticipant("did:web:" + participantId)
                     .participantContextId(participantId)
                     .active(true)
-                    .did("did:web:" + participantId)
-                    .keys(Set.of(createKeyDescriptor().active(true).build()))
+                    .keys(Set.of(createKeyDescriptor("did:web:" + participantId).active(true).build()))
                     .build();
 
             router.registerSync(DidDocumentPublished.class, subscriber);
@@ -192,7 +315,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifError()
                     .statusCode(anyOf(equalTo(200), equalTo(204)))
@@ -216,12 +339,11 @@ public class IdentityHubParticipantContextApiEndToEndTest {
         void createNewUser_withCustomSecretAlias(IdentityHub identityHub, Vault vault) {
 
             var participantId = UUID.randomUUID().toString();
-            var manifest = createNewParticipant()
+            var manifest = createNewParticipant("did:web:" + participantId)
                     .participantContextId(participantId)
                     .active(true)
                     .apiKeyAlias("test-apikey-alias")
-                    .did("did:web:" + participantId)
-                    .keys(Set.of(createKeyDescriptor().privateKeyAlias("test-privatekey-alias").active(true).build()))
+                    .keys(Set.of(createKeyDescriptor("did:web:" + participantId).privateKeyAlias("test-privatekey-alias").active(true).build()))
                     .property(CLIENT_SECRET_PROPERTY, "test-clientsecret-alias")
                     .build();
 
@@ -229,7 +351,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifError()
                     .statusCode(anyOf(equalTo(200), equalTo(204)))
@@ -246,18 +368,17 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             router.registerSync(ParticipantContextCreated.class, subscriber);
 
             var participantId = UUID.randomUUID().toString();
-            var manifest = createNewParticipant()
+            var manifest = createNewParticipant("did:web:" + participantId)
                     .active(true)
                     .participantContextId(participantId)
-                    .did("did:web:" + participantId)
-                    .keys(Set.of(createKeyDescriptor().active(false).build()))
+                    .keys(Set.of(createKeyDescriptor("did:web:" + participantId).active(false).build()))
                     .build();
 
             identityHub.getIdentityEndpoint().baseRequest()
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifError()
                     .statusCode(anyOf(equalTo(200), equalTo(204)))
@@ -294,7 +415,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(auth)
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifError()
                     .statusCode(403)
@@ -316,7 +437,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(authorizeUser(principal, identityHub))
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403)
@@ -339,7 +460,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(409);
@@ -362,7 +483,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifError()
                     .statusCode(anyOf(equalTo(200), equalTo(204)))
@@ -387,7 +508,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
                     .body(manifest)
-                    .post("/v1beta/participants/")
+                    .post("/v1/participants/")
                     .then()
                     .log().ifError()
                     .statusCode(anyOf(equalTo(200), equalTo(204)))
@@ -413,7 +534,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
 
             identityHub.getIdentityEndpoint().baseRequest()
                     .header(authorizeUser(SUPER_USER, identityHub)).contentType(ContentType.JSON)
-                    .post("/v1beta/participants/%s/state?isActive=true".formatted(participantId))
+                    .post("/v1/participants/%s/state?isActive=true".formatted(participantId))
                     .then()
                     .log().ifError()
                     .statusCode(204);
@@ -443,7 +564,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
-                    .post("/v1beta/participants/%s/state?isActive=false".formatted(participantContextId))
+                    .post("/v1/participants/%s/state?isActive=false".formatted(participantContextId))
                     .then()
                     .log().ifError()
                     .statusCode(204);
@@ -473,7 +594,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
-                    .delete("/v1beta/participants/%s".formatted(participantContextId))
+                    .delete("/v1/participants/%s".formatted(participantContextId))
                     .then()
                     .log().ifError()
                     .statusCode(204);
@@ -482,6 +603,171 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             assertThat(identityHub.getKeyPairsForParticipant(participantContextId)).isEmpty();
             assertThat(vault.resolveSecret(alias)).isNull();
             assertThat(vault.resolveSecret(apiTokenAlias)).isNull();
+        }
+
+        @Test
+        void deleteParticipant_shouldDeleteHolderData(IdentityHub identityHub, HolderCredentialRequestStore requestStore, CredentialOfferStore offerStore) {
+            var participantContextId = "another-user";
+            identityHub.createParticipant(participantContextId);
+            identityHub.storeCredential(createCredential(), participantContextId);
+            // terminal states, so that the request and the offer are not leased by their state machines while they are deleted
+            requestStore.save(HolderCredentialRequest.Builder.newInstance()
+                    .id(UUID.randomUUID().toString())
+                    .participantContextId(participantContextId)
+                    .issuerDid("did:web:issuer")
+                    .requestedCredential("credential-object-id", "TestCredential", "VC1_0_JWT")
+                    .state(HolderRequestState.ISSUED.code())
+                    .build());
+            offerStore.save(CredentialOffer.Builder.newInstance()
+                    .id(UUID.randomUUID().toString())
+                    .participantContextId(participantContextId)
+                    .issuer("did:web:issuer")
+                    .state(CredentialOfferStatus.PROCESSED.code())
+                    .build());
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .delete("/v1/participants/%s".formatted(participantContextId))
+                    .then()
+                    .log().ifError()
+                    .statusCode(204);
+
+            // a participant context that is created with the same ID does not inherit the data of the deleted one
+            identityHub.createParticipant(participantContextId);
+            var query = queryByParticipantContextId(participantContextId).build();
+            assertThat(identityHub.getCredentialsForParticipant(participantContextId)).isEmpty();
+            assertThat(requestStore.query(query)).isEmpty();
+            assertThat(offerStore.query(query)).isEmpty();
+        }
+
+        @Test
+        void deleteParticipant_shouldDeleteAllHolderData_whenMoreThanDefaultLimit(IdentityHub identityHub, HolderCredentialRequestStore requestStore,
+                                                                                  CredentialOfferStore offerStore) {
+            var participantContextId = "another-user";
+            identityHub.createParticipant(participantContextId);
+            // more records than the default QuerySpec limit and the batch size of the cleanup
+            range(0, 150).forEach(i -> {
+                requestStore.save(HolderCredentialRequest.Builder.newInstance()
+                        .id(UUID.randomUUID().toString())
+                        .participantContextId(participantContextId)
+                        .issuerDid("did:web:issuer")
+                        .requestedCredential("credential-object-id-" + i, "TestCredential", "VC1_0_JWT")
+                        .state(HolderRequestState.ISSUED.code())
+                        .build());
+                offerStore.save(CredentialOffer.Builder.newInstance()
+                        .id(UUID.randomUUID().toString())
+                        .participantContextId(participantContextId)
+                        .issuer("did:web:issuer")
+                        .state(CredentialOfferStatus.PROCESSED.code())
+                        .build());
+            });
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .delete("/v1/participants/%s".formatted(participantContextId))
+                    .then()
+                    .log().ifError()
+                    .statusCode(204);
+
+            var query = queryByParticipantContextId(participantContextId).unlimited().build();
+            assertThat(requestStore.query(query)).isEmpty();
+            assertThat(offerStore.query(query)).isEmpty();
+        }
+
+        @Test
+        void deactivateParticipant_shouldRejectItsRequests(IdentityHub identityHub) {
+            var participantContextId = "test-user";
+            var userAuth = authorizeUser(participantContextId, identityHub);
+            var adminAuth = authorizeUser(SUPER_USER, identityHub);
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(userAuth)
+                    .accept(ContentType.JSON)
+                    .get("/v1/participants/" + participantContextId)
+                    .then()
+                    .statusCode(200);
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(adminAuth)
+                    .contentType(ContentType.JSON)
+                    .post("/v1/participants/%s/state?isActive=false".formatted(participantContextId))
+                    .then()
+                    .log().ifError()
+                    .statusCode(204);
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(userAuth)
+                    .accept(ContentType.JSON)
+                    .get("/v1/participants/" + participantContextId)
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(401);
+
+            // an admin still manages the deactivated participant context
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(adminAuth)
+                    .accept(ContentType.JSON)
+                    .get("/v1/participants/" + participantContextId)
+                    .then()
+                    .statusCode(200);
+        }
+
+        @ParameterizedTest(name = "Expect 403, target = {0}, isActive = {1}")
+        @CsvSource({"victim,false", "victim,true", SUPER_USER + ",false", "attacker,false", "attacker,true"})
+        void updateParticipantState_whenNotSuperuser_expect403(String target, boolean isActive, IdentityHub identityHub) {
+            var attackerAuth = authorizeUser("attacker", identityHub);
+            identityHub.createParticipant("victim");
+            identityHub.createSuperUser();
+            var stateBefore = identityHub.getParticipant(target).getState();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(attackerAuth)
+                    .contentType(ContentType.JSON)
+                    .post("/v1/participants/%s/state?isActive=%s".formatted(target, isActive))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(403);
+
+            assertThat(identityHub.getParticipant(target).getState()).isEqualTo(stateBefore);
+        }
+
+        @ParameterizedTest(name = "Expect 403, target = {0}")
+        @ValueSource(strings = {"victim", SUPER_USER})
+        void deleteParticipant_whenNotOwner_expect403(String target, IdentityHub identityHub) {
+            var attackerAuth = authorizeUser("attacker", identityHub);
+            identityHub.createParticipant("victim");
+            identityHub.createSuperUser();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(attackerAuth)
+                    .contentType(ContentType.JSON)
+                    .delete("/v1/participants/%s".formatted(target))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(403);
+
+            assertThat(identityHub.getParticipant(target)).isNotNull();
+            assertThat(identityHub.getDidForParticipant(target)).hasSize(1);
+        }
+
+        @Test
+        void deleteParticipant_whenOwner(IdentityHub identityHub, IdentityHubParticipantContextService participantContextService) {
+            var participantContextId = "some-user";
+            var userAuth = authorizeUser(participantContextId, identityHub);
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(userAuth)
+                    .contentType(ContentType.JSON)
+                    .delete("/v1/participants/%s".formatted(participantContextId))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(204);
+
+            assertThat(participantContextService.getParticipantContext(participantContextId).succeeded()).isFalse();
+            assertThat(identityHub.getDidForParticipant(participantContextId)).isEmpty();
+            assertThat(identityHub.getKeyPairsForParticipant(participantContextId)).isEmpty();
         }
 
         @Test
@@ -494,11 +780,47 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .allSatisfy(t -> identityHub.getIdentityEndpoint().baseRequest()
                             .header(t)
                             .contentType(ContentType.JSON)
-                            .post("/v1beta/participants/%s/token".formatted(participantContextId))
+                            .post("/v1/participants/%s/token".formatted(participantContextId))
                             .then()
                             .log().ifError()
                             .statusCode(200)
                             .body(notNullValue()));
+        }
+
+        @Test
+        void regenerateStsClientSecret(IdentityHub identityHub, StsAccountStore accountStore, Vault vault) {
+            var participantContextId = "another-user";
+            var userAuth = authorizeUser(participantContextId, identityHub);
+            var account = accountStore.findById(participantContextId).getContent();
+            var oldSecret = vault.resolveSecret(participantContextId, account.getSecretAlias());
+
+            var newSecret = identityHub.getIdentityEndpoint().baseRequest()
+                    .header(userAuth)
+                    .contentType(ContentType.JSON)
+                    .post("/v1/participants/%s/sts/secret".formatted(participantContextId))
+                    .then()
+                    .log().ifError()
+                    .statusCode(200)
+                    .extract().body().asString();
+
+            assertThat(newSecret).isNotEqualTo(oldSecret)
+                    .isEqualTo(vault.resolveSecret(participantContextId, account.getSecretAlias()));
+            stsTokenRequest(identityHub, account.getClientId(), oldSecret).statusCode(401);
+            stsTokenRequest(identityHub, account.getClientId(), newSecret).statusCode(200);
+        }
+
+        @Test
+        void regenerateStsClientSecret_whenNoStsAccount_shouldReturn404(IdentityHub identityHub, IdentityHubParticipantContextService participantContextService) {
+            var manifest = createNewParticipant().provisionStsAccount(false).build();
+            participantContextService.createParticipantContext(manifest).orElseThrow(f -> new AssertionError(f.getFailureDetail()));
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .post("/v1/participants/%s/sts/secret".formatted(manifest.getParticipantContextId()))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(404);
         }
 
         @Test
@@ -510,7 +832,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(authorizeUser(SUPER_USER, identityHub))
                     .contentType(ContentType.JSON)
                     .body(List.of("role1", "role2", "admin"))
-                    .put("/v1beta/participants/%s/scopes".formatted(participantContextId))
+                    .put("/v1/participants/%s/scopes".formatted(participantContextId))
                     .then()
                     .log().ifError()
                     .statusCode(204);
@@ -519,7 +841,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
         }
 
         @ParameterizedTest(name = "Expect 403, role = {0}")
-        @ValueSource(strings = { "some-role", "admin" })
+        @ValueSource(strings = {"some-role", "admin"})
         void updateScopes_whenNotSuperuser(String role, IdentityHub identityHub) {
             var participantContextId = "some-user";
             var userAuth = authorizeUser(participantContextId, identityHub);
@@ -528,7 +850,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                     .header(userAuth)
                     .contentType(ContentType.JSON)
                     .body(List.of(role))
-                    .put("/v1beta/participants/%s/scopes".formatted(participantContextId))
+                    .put("/v1/participants/%s/scopes".formatted(participantContextId))
                     .then()
                     .log().ifError()
                     .statusCode(403);
@@ -544,7 +866,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             var found = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(SUPER_USER, identityHub))
-                    .get("/v1beta/participants")
+                    .get("/v1/participants")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -562,7 +884,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             var found = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(SUPER_USER, identityHub))
-                    .get("/v1beta/participants?offset=2&limit=4")
+                    .get("/v1/participants?offset=2&limit=4")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -580,7 +902,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             var found = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(authorizeUser(SUPER_USER, identityHub))
-                    .get("/v1beta/participants")
+                    .get("/v1/participants")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -600,13 +922,25 @@ public class IdentityHubParticipantContextApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(attackerAuth)
-                    .get("/v1beta/participants")
+                    .get("/v1/participants")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
         }
 
         protected abstract Header authorizeUser(String participantContextId, IdentityHub identityHub);
+
+        private ValidatableResponse stsTokenRequest(IdentityHub identityHub, String clientId, String clientSecret) {
+            return identityHub.getStsEndpoint().baseRequest()
+                    .contentType("application/x-www-form-urlencoded")
+                    .formParam("grant_type", "client_credentials")
+                    .formParam("client_id", clientId)
+                    .formParam("client_secret", clientSecret)
+                    .formParam("audience", "audience")
+                    .post("/token")
+                    .then()
+                    .log().ifValidationFails();
+        }
 
     }
 
@@ -632,18 +966,16 @@ public class IdentityHubParticipantContextApiEndToEndTest {
     @Nested
     @PostgresqlIntegrationTest
     class Postgres extends Tests {
+        static final String DB_NAME = "runtime";
 
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String DB_NAME = "runtime";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(DB_NAME);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension IDENTITY_HUB_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -655,6 +987,99 @@ public class IdentityHubParticipantContextApiEndToEndTest {
                 .paramProvider(IdentityHub.class, IdentityHub::forContext)
                 .build();
 
+        /**
+         * Only runs against a transactional store, since the in-memory stores cannot roll back.
+         */
+        @ParameterizedTest(name = "key ID: {0}, service ID: {1}")
+        @CsvSource({"key-1, did:web:invalid-ids#service", "did:web:invalid-ids#key-1, service"})
+        void createNewUser_whenKeyIdOrServiceIdInvalid_shouldRollBack(String keyId, String serviceId, IdentityHub identityHub, Vault vault) {
+            var did = "did:web:invalid-ids";
+            var manifest = createNewParticipant(did)
+                    .serviceEndpoints(Set.of(new Service(serviceId, "CredentialService", "https://test.com/credentials")))
+                    .keys(Set.of(createKeyDescriptor(did).keyId(keyId).build()))
+                    .build();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .body(manifest)
+                    .post("/v1/participants/")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400);
+
+            var participantContextId = manifest.getParticipantContextId();
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .get("/v1/participants/" + participantContextId)
+                    .then()
+                    .statusCode(404);
+            assertThat(identityHub.getKeyPairsForParticipant(participantContextId)).isEmpty();
+            assertThat(identityHub.getDidForParticipant(participantContextId)).isEmpty();
+            assertThat(vault.resolveSecret(participantContextId, "another-alias")).isNull();
+            assertThat(vault.resolveSecret(participantContextId, participantContextId + "-apikey")).isNull();
+            assertThat(vault.resolveSecret(participantContextId, manifest.clientSecretAlias())).isNull();
+        }
+
+        @Test
+        void createNewUser_whenKeyPairFails_shouldRollBackAndAllowRetry(IdentityHub identityHub, Vault vault, EventRouter router) {
+            var subscriber = mock(EventSubscriber.class);
+            router.registerSync(DidDocumentPublished.class, subscriber);
+
+            var participantId = UUID.randomUUID().toString();
+            var did = "did:web:" + participantId;
+            // both key pairs have the same key ID, so whichever is added second fails after the first was generated
+            var manifest = createNewParticipant(did)
+                    .participantContextId(participantId)
+                    .active(true)
+                    .keys(Set.of(
+                            createKeyDescriptor(did).keyId(did + "#key1").privateKeyAlias("alias1").active(true).build(),
+                            createKeyDescriptor(did).keyId(did + "#key1").privateKeyAlias("alias2").active(true).build()))
+                    .build();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .body(manifest)
+                    .post("/v1/participants/")
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(409);
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .get("/v1/participants/" + participantId)
+                    .then()
+                    .statusCode(404);
+            assertThat(identityHub.getKeyPairsForParticipant(participantId)).isEmpty();
+            assertThat(identityHub.getDidForParticipant(participantId)).isEmpty();
+            assertThat(vault.resolveSecret(participantId, "alias1")).isNull();
+            assertThat(vault.resolveSecret(participantId, "alias2")).isNull();
+            assertThat(vault.resolveSecret(participantId, participantId + "-apikey")).isNull();
+            assertThat(vault.resolveSecret(participantId, manifest.clientSecretAlias())).isNull();
+            verify(subscriber, never()).on(any());
+
+            // a private key that remained in the vault would block adding a key pair with its alias again
+            var retry = createNewParticipant(did)
+                    .participantContextId(participantId)
+                    .active(true)
+                    .keys(Set.of(
+                            createKeyDescriptor(did).keyId(did + "#key1").privateKeyAlias("alias1").active(true).build(),
+                            createKeyDescriptor(did).keyId(did + "#key2").privateKeyAlias("alias2").active(true).build()))
+                    .build();
+
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .header(authorizeUser(SUPER_USER, identityHub))
+                    .contentType(ContentType.JSON)
+                    .body(retry)
+                    .post("/v1/participants/")
+                    .then()
+                    .log().ifError()
+                    .statusCode(anyOf(equalTo(200), equalTo(204)));
+
+            assertThat(identityHub.getKeyPairsForParticipant(participantId)).hasSize(2);
+        }
+
         @Override
         protected Header authorizeUser(String participantContextId, IdentityHub identityHub) {
             return authorizeTokenBased(participantContextId, identityHub);
@@ -665,8 +1090,7 @@ public class IdentityHubParticipantContextApiEndToEndTest {
     @EndToEndTest
     class InMemoryOauth2 extends Tests {
 
-        private static final String ISSUER = "issuer";
-
+        static final String ISSUER = "issuer";
         @Order(0)
         @RegisterExtension
         static final OauthServerEndToEndExtension OAUTH_2_EXTENSION = OauthServerEndToEndExtension.Builder.newInstance()
@@ -694,22 +1118,22 @@ public class IdentityHubParticipantContextApiEndToEndTest {
     @EndToEndTest
     class PostgresOauth2 extends Tests {
 
-        @Order(0)
-        @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String ISSUER = "issuer";
+        static final String ISSUER = "issuer";
+        static final String DB_NAME = "runtime";
         @Order(0)
         @RegisterExtension
         static final OauthServerEndToEndExtension OAUTH_2_EXTENSION = OauthServerEndToEndExtension.Builder.newInstance()
                 .issuer(ISSUER)
                 .build();
-        private static final String DB_NAME = "runtime";
+
+        @Order(0)
+        @RegisterExtension
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(DB_NAME);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension IDENTITY_HUB_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()

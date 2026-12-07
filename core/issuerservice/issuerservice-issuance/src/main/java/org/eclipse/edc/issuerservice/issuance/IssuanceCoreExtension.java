@@ -9,12 +9,16 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - status list managers per status list type
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
 package org.eclipse.edc.issuerservice.issuance;
 
+import org.eclipse.edc.identityhub.protocols.dcp.issuer.spi.DcpIssuerProfiles;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
+import org.eclipse.edc.identityhub.statemachine.IdentityHubStateMachineConfiguration;
 import org.eclipse.edc.issuerservice.issuance.process.IssuanceProcessManagerImpl;
 import org.eclipse.edc.issuerservice.issuance.process.IssuanceProcessServiceImpl;
 import org.eclipse.edc.issuerservice.spi.credentials.CredentialStatusService;
@@ -30,26 +34,28 @@ import org.eclipse.edc.runtime.metamodel.annotation.Configuration;
 import org.eclipse.edc.runtime.metamodel.annotation.Extension;
 import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Provider;
-import org.eclipse.edc.runtime.metamodel.annotation.SettingContext;
 import org.eclipse.edc.spi.monitor.Monitor;
+import org.eclipse.edc.spi.security.Vault;
 import org.eclipse.edc.spi.system.ExecutorInstrumentation;
 import org.eclipse.edc.spi.system.ServiceExtension;
 import org.eclipse.edc.spi.telemetry.Telemetry;
-import org.eclipse.edc.statemachine.StateMachineConfiguration;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import java.time.Clock;
 
 import static org.eclipse.edc.issuerservice.issuance.IssuanceCoreExtension.NAME;
 
+/**
+ * Provides the {@link IssuanceProcessService} and the {@link IssuanceProcessManager}, and starts and stops the latter's
+ * state machine with the runtime. The state machine is configured under {@code edc.issuer.issuance}.
+ */
 @Extension(NAME)
 public class IssuanceCoreExtension implements ServiceExtension {
 
     public static final String NAME = "Issuance Core Extension";
 
-    @SettingContext("edc.issuer.issuance")
-    @Configuration
-    private StateMachineConfiguration stateMachineConfiguration;
+    @Configuration(context = "edc.issuer.issuance")
+    private IdentityHubStateMachineConfiguration stateMachineConfiguration;
 
     private IssuanceProcessManager issuanceProcessManager;
 
@@ -65,6 +71,8 @@ public class IssuanceCoreExtension implements ServiceExtension {
     @Inject
     private CredentialStore credentialStore;
 
+    @Inject
+    private Vault vault;
     @Inject
     private Monitor monitor;
 
@@ -90,12 +98,16 @@ public class IssuanceCoreExtension implements ServiceExtension {
     private CredentialStatusService credentialStatusService;
 
     @Inject
+    private DcpIssuerProfiles issuerProfiles;
+
+    @Inject
     private IssuanceObservable issuanceObservable;
 
     @Provider
     public IssuanceProcessManager createIssuanceProcessManager() {
 
         if (issuanceProcessManager == null) {
+            stateMachineConfiguration.warnIfBatchMayOutlastLease(monitor, "issuance process");
             var waitStrategy = retryStrategy != null ? retryStrategy : stateMachineConfiguration.iterationWaitExponentialWaitStrategy();
             issuanceProcessManager = IssuanceProcessManagerImpl.Builder.newInstance()
                     .store(issuanceProcessStore)
@@ -110,8 +122,11 @@ public class IssuanceCoreExtension implements ServiceExtension {
                     .credentialStore(credentialStore)
                     .credentialStorageClient(credentialStorageClient)
                     .credentialStatusService(credentialStatusService)
+                    .issuerProfiles(issuerProfiles)
                     .entityRetryProcessConfiguration(stateMachineConfiguration.entityRetryProcessConfiguration())
                     .observable(issuanceObservable)
+                    .vault(vault)
+                    .transactionContext(transactionContext)
                     .build();
         }
         return issuanceProcessManager;

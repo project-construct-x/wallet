@@ -18,12 +18,15 @@ plugins {
 
 dependencies {
     api(project(":spi:issuerservice:issuerservice-issuance-spi"))
-    implementation(libs.edc.lib.sql)
+    implementation(project(":core:lib:common-lib"))
+    implementation(libs.edc.lib.core)
     implementation(libs.edc.sql.bootstrapper)
     implementation(libs.edc.sql.lease)
-    implementation(libs.edc.spi.transaction.datasource)
+    implementation(libs.edc.spi.core)
 
     testImplementation(testFixtures(project(":spi:issuerservice:issuerservice-issuance-spi")))
     testImplementation(testFixtures(libs.edc.sql.test.fixtures))
     testImplementation(libs.edc.junit)
+    testImplementation(libs.awaitility)
+    testImplementation(libs.edc.transaction.local)
 }

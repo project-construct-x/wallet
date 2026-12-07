@@ -18,12 +18,16 @@ plugins {
 
 dependencies {
     api(project(":spi:verifiable-credential-spi"))
-    implementation(libs.edc.lib.sql)
+    implementation(libs.edc.lib.core)
     implementation(libs.edc.sql.lease)
     implementation(libs.edc.sql.bootstrapper)
-    implementation(libs.edc.spi.transaction.datasource)
+    implementation(libs.edc.spi.core)
 
     testImplementation(testFixtures(project(":spi:verifiable-credential-spi")))
     testImplementation(testFixtures(libs.edc.sql.test.fixtures))
     testImplementation(libs.edc.junit)
+    testImplementation(libs.awaitility)
+    // needed by the lease tests: the standard test fixture auto-commits every statement, so a lease is never held by an
+    // open transaction
+    testImplementation(libs.edc.transaction.local)
 }

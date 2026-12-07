@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - status list managers per status list type
  *
  */
 
@@ -22,14 +23,13 @@ dependencies {
     api(project(":spi:verifiable-credential-spi"))
     api(project(":spi:issuerservice:issuerservice-holder-spi"))
     api(project(":spi:issuerservice:issuerservice-issuance-spi"))
+    api(project(":spi:issuerservice:issuerservice-credential-spi"))
     api(project(":protocols:dcp:dcp-spi"))
     api(project(":protocols:dcp:dcp-issuer:dcp-issuer-spi"))
-    api(libs.edc.spi.jwt)
-    api(libs.edc.spi.http)
-    api(libs.edc.spi.identity.did)
-    api(libs.edc.spi.transaction)
+    api(libs.edc.spi.core)
     implementation(libs.edc.vc.jwt)
-    implementation(libs.edc.lib.token)
+    implementation(project(":core:lib:common-lib"))
+    implementation(libs.edc.lib.core)
     implementation(libs.nimbus.jwt)
     implementation(libs.opentelemetry.instrumentation.annotations)
     implementation(libs.opentelemetry.api)

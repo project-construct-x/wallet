@@ -14,8 +14,6 @@
 
 package org.eclipse.edc.issuerservice.publisher.api;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.ws.rs.DefaultValue;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.HeaderParam;
@@ -33,23 +31,32 @@ import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.web.spi.exception.InvalidRequestException;
 import org.eclipse.edc.web.spi.exception.ObjectConflictException;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.ObjectMapper;
 
 import java.util.List;
 import java.util.function.Supplier;
 
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 
+/**
+ * Serves published status list credentials from the {@link CredentialStore}. A credential is looked up by its public URL,
+ * which is the base URL, resolved for each request, plus the last path segment of the request. It is returned as
+ * {@code application/vc+jwt}, or as JSON if the {@code Accept} header is {@code application/json}.
+ */
 @Path("{any:.*}")
 public class StatusListCredentialController {
     private static final List<String> SUPPORTED_TYPES = List.of(APPLICATION_JSON, "application/vc+jwt", MediaType.WILDCARD);
     private final CredentialStore store;
     private final Monitor monitor;
     private final Supplier<ObjectMapper> mapper;
+    private final Supplier<String> baseUrl;
 
-    public StatusListCredentialController(CredentialStore store, Monitor monitor, Supplier<ObjectMapper> mapper) {
+    public StatusListCredentialController(CredentialStore store, Monitor monitor, Supplier<ObjectMapper> mapper, Supplier<String> baseUrl) {
         this.store = store;
         this.monitor = monitor;
         this.mapper = mapper;
+        this.baseUrl = baseUrl;
     }
 
     @GET
@@ -63,7 +70,8 @@ public class StatusListCredentialController {
         }
 
         var httpUrl = context.getUriInfo().getAbsolutePath();
-        var credentialId = StatusListCredentialUrl.extractIdFromUrl(httpUrl);
+        // status list credentials are identified by their public URL, which differs from the request URL behind a proxy
+        var credentialId = StatusListCredentialUrl.createUrl(baseUrl.get(), StatusListCredentialUrl.extractIdFromUrl(httpUrl));
 
         var query = QuerySpec.Builder.newInstance()
                 .filter(new Criterion("verifiableCredential.credential.id", "=", credentialId))
@@ -94,7 +102,7 @@ public class StatusListCredentialController {
             try {
                 body = mapper.get().writeValueAsString(selectedCredential.getVerifiableCredential().credential());
                 contentType = APPLICATION_JSON;
-            } catch (JsonProcessingException e) {
+            } catch (JacksonException e) {
                 throw new EdcException(e);
             }
         }

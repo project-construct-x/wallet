@@ -29,8 +29,15 @@ import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import static org.eclipse.edc.identityhub.did.store.sql.SqlDidResourceStoreExtension.NAME;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.FEATURE_KEY;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.POSTGRES;
 
-@Extension(value = NAME)
+/**
+ * Provides the SQL-backed {@link DidResourceStore} and registers its schema with the {@link SqlSchemaBootstrapper}. Falls
+ * back to the {@link PostgresDialectStatements} if no {@link DidResourceStatements} are provided. Bound to
+ * {@code edc.feature.persistence=postgres}.
+ */
+@Extension(value = NAME, featureKey = FEATURE_KEY, featureValue = POSTGRES)
 public class SqlDidResourceStoreExtension implements ServiceExtension {
     public static final String NAME = "DID Resource SQL Store Extension";
 
@@ -57,7 +64,7 @@ public class SqlDidResourceStoreExtension implements ServiceExtension {
 
     @Provider
     public DidResourceStore createSqlStore(ServiceExtensionContext context) {
-        return new SqlDidResourceStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager.getMapper(),
+        return new SqlDidResourceStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager::getMapper,
                 queryExecutor, getStatementImpl());
     }
 

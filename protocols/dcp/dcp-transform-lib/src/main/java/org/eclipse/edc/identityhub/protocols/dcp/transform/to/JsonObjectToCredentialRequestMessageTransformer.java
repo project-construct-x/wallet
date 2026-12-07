@@ -14,8 +14,6 @@
 
 package org.eclipse.edc.identityhub.protocols.dcp.transform.to;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
 import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
 import jakarta.json.JsonValue;
@@ -23,11 +21,13 @@ import org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialRequestMess
 import org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialRequestSpecifier;
 import org.eclipse.edc.jsonld.spi.JsonLdKeywords;
 import org.eclipse.edc.jsonld.spi.JsonLdNamespace;
-import org.eclipse.edc.jsonld.spi.transformer.AbstractNamespaceAwareJsonLdTransformer;
+import org.eclipse.edc.jsonld.spi.transformer.NamespacedJsonLdToModelTransformer;
 import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.transform.spi.TransformerContext;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
 
 import java.util.List;
 import java.util.Optional;
@@ -35,7 +35,11 @@ import java.util.Optional;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialRequestMessage.CREDENTIAL_REQUEST_MESSAGE_CREDENTIALS_TERM;
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialRequestMessage.CREDENTIAL_REQUEST_MESSAGE_HOLDER_PID_TERM;
 
-public class JsonObjectToCredentialRequestMessageTransformer extends AbstractNamespaceAwareJsonLdTransformer<JsonObject, CredentialRequestMessage> {
+/**
+ * Transforms an expanded JSON-LD {@code CredentialRequestMessage} into a {@link CredentialRequestMessage}. The
+ * requested credentials are read from a {@code @json} literal into {@link CredentialRequestSpecifier}s.
+ */
+public class JsonObjectToCredentialRequestMessageTransformer extends NamespacedJsonLdToModelTransformer<JsonObject, CredentialRequestMessage> {
 
     private final TypeManager typeManager;
     private final String typeContext;
@@ -64,7 +68,7 @@ public class JsonObjectToCredentialRequestMessageTransformer extends AbstractNam
         try {
             return typeManager.getMapper(typeContext).readValue(rawJson.toString(), new TypeReference<>() {
             });
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             context.reportProblem("Error reading JSON literal: %s".formatted(e.getMessage()));
             return null;
         }

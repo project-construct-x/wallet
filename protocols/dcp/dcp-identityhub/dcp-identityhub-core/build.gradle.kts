@@ -20,9 +20,10 @@ plugins {
 dependencies {
     api(project(":spi:identity-hub-spi"))
     api(project(":protocols:dcp:dcp-spi"))
-    api(libs.edc.spi.identity.did)
+    api(libs.edc.spi.core)
+    implementation(project(":core:lib:common-lib"))
     implementation(libs.edc.vc.jwt)
-    implementation(libs.edc.lib.token)
+    implementation(libs.edc.lib.core)
     testImplementation(libs.edc.junit)
     testImplementation(testFixtures(project(":spi:verifiable-credential-spi")))
 }

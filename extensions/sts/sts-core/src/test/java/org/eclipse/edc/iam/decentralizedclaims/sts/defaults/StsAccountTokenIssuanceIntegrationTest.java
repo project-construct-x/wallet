@@ -14,19 +14,14 @@
 
 package org.eclipse.edc.iam.decentralizedclaims.sts.defaults;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nimbusds.jwt.SignedJWT;
-import org.eclipse.edc.boot.vault.InMemoryVault;
-import org.eclipse.edc.iam.decentralizedclaims.sts.defaults.store.InMemoryStsAccountStore;
 import org.eclipse.edc.iam.decentralizedclaims.sts.service.EmbeddedSecureTokenService;
 import org.eclipse.edc.iam.decentralizedclaims.sts.service.StsClientTokenGeneratorServiceImpl;
 import org.eclipse.edc.iam.decentralizedclaims.sts.spi.model.StsAccountTokenAdditionalParams;
 import org.eclipse.edc.identityhub.spi.keypair.KeyPairService;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairResource;
-import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyDescriptor;
-import org.eclipse.edc.identityhub.spi.participantcontext.model.ParticipantManifest;
-import org.eclipse.edc.identityhub.sts.accountservice.RandomStringGenerator;
-import org.eclipse.edc.identityhub.sts.accountservice.StsAccountServiceImpl;
+import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipantContextService;
+import org.eclipse.edc.identityhub.spi.participantcontext.model.IdentityHubParticipantContext;
 import org.eclipse.edc.junit.annotations.ComponentTest;
 import org.eclipse.edc.jwt.validation.jti.JtiValidationStore;
 import org.eclipse.edc.keys.KeyParserRegistryImpl;
@@ -34,15 +29,16 @@ import org.eclipse.edc.keys.VaultPrivateKeyResolver;
 import org.eclipse.edc.keys.keyparsers.JwkParser;
 import org.eclipse.edc.keys.keyparsers.PemParser;
 import org.eclipse.edc.keys.spi.KeyParserRegistry;
-import org.eclipse.edc.query.CriterionOperatorRegistryImpl;
 import org.eclipse.edc.security.token.jwt.DefaultJwsSignerProvider;
 import org.eclipse.edc.spi.result.ServiceResult;
 import org.eclipse.edc.spi.result.StoreResult;
 import org.eclipse.edc.spi.security.Vault;
 import org.eclipse.edc.token.JwtGenerationService;
 import org.eclipse.edc.transaction.spi.NoopTransactionContext;
+import org.eclipse.edc.vault.InMemoryVault;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.time.Clock;
@@ -71,17 +67,15 @@ import static org.mockito.Mockito.when;
 @ComponentTest
 public class StsAccountTokenIssuanceIntegrationTest {
 
-    private final InMemoryStsAccountStore clientStore = new InMemoryStsAccountStore(CriterionOperatorRegistryImpl.ofDefaults());
     private final Vault vault = new InMemoryVault(mock(), null);
     private final KeyParserRegistry keyParserRegistry = new KeyParserRegistryImpl();
     private final JtiValidationStore jtiValidationStore = mock();
     private final KeyPairService keyPairService = mock();
-    private StsAccountServiceImpl clientService;
+    private final IdentityHubParticipantContextService participantContextService = mock();
     private StsClientTokenGeneratorServiceImpl tokenGeneratorService;
 
     @BeforeEach
     void setup() throws IOException {
-        clientService = new StsAccountServiceImpl(clientStore, new NoopTransactionContext(), vault, new RandomStringGenerator());
 
         keyParserRegistry.register(new PemParser(mock()));
         keyParserRegistry.register(new JwkParser(new ObjectMapper(), mock()));
@@ -98,8 +92,14 @@ public class StsAccountTokenIssuanceIntegrationTest {
                         .usage(TOKEN_SIGNING)
                         .build()));
 
+        when(participantContextService.getParticipantContext(anyString())).thenAnswer(i -> ServiceResult.success(IdentityHubParticipantContext.Builder.newInstance()
+                .id(i.getArgument(0))
+                .did("did:web:" + i.getArgument(0))
+                .apiTokenAlias("api-token-alias")
+                .build()));
+        when(participantContextService.rejectIfDeactivated(any())).thenCallRealMethod();
         tokenGeneratorService = new StsClientTokenGeneratorServiceImpl(60 * 5, new EmbeddedSecureTokenService(new NoopTransactionContext(), 60 * 5,
-                new JwtGenerationService(new DefaultJwsSignerProvider(privateKeyResolver)), Clock.systemUTC(), clientService, keyPairService));
+                new JwtGenerationService(new DefaultJwsSignerProvider(privateKeyResolver)), Clock.systemUTC(), keyPairService, participantContextService));
     }
 
     @Test
@@ -120,16 +120,6 @@ public class StsAccountTokenIssuanceIntegrationTest {
         var additional = StsAccountTokenAdditionalParams.Builder.newInstance().audience(audience).build();
 
         vault.storeSecret(participantId, privateKeyAlias, loadResourceFile("ec-privatekey.pem"));
-
-        var createResult = clientService.createAccount(ParticipantManifest.Builder.newInstance()
-                .participantContextId(participantId)
-                .did(did)
-                .key(KeyDescriptor.Builder.newInstance()
-                        .keyId("public-key")
-                        .privateKeyAlias(privateKeyAlias)
-                        .build())
-                .build(), secretAlias);
-        assertThat(createResult.succeeded()).isTrue();
 
         var tokenResult = tokenGeneratorService.tokenFor(client, additional);
 
@@ -166,16 +156,6 @@ public class StsAccountTokenIssuanceIntegrationTest {
 
         vault.storeSecret(participantId, privateKeyAlias, loadResourceFile("ec-privatekey.pem"));
 
-        var createResult = clientService.createAccount(ParticipantManifest.Builder.newInstance()
-                .participantContextId(participantId)
-                .did(did)
-                .key(KeyDescriptor.Builder.newInstance()
-                        .keyId("public-key")
-                        .privateKeyAlias(privateKeyAlias)
-                        .build())
-                .build(), secretAlias);
-        assertThat(createResult.succeeded()).isTrue();
-
         var tokenResult = tokenGeneratorService.tokenFor(client, additional);
         var jwt = SignedJWT.parse(tokenResult.getContent().getToken());
 
@@ -208,16 +188,6 @@ public class StsAccountTokenIssuanceIntegrationTest {
         var additional = StsAccountTokenAdditionalParams.Builder.newInstance().audience(audience).accessToken(accessToken).build();
 
         vault.storeSecret(participantId, privateKeyAlias, loadResourceFile("ec-privatekey.pem"));
-
-        var createResult = clientService.createAccount(ParticipantManifest.Builder.newInstance()
-                .participantContextId(participantId)
-                .did(did)
-                .key(KeyDescriptor.Builder.newInstance()
-                        .keyId("public-key")
-                        .privateKeyAlias(privateKeyAlias)
-                        .build())
-                .build(), secretAlias);
-        assertThat(createResult.succeeded()).isTrue();
 
         var tokenResult = tokenGeneratorService.tokenFor(client, additional);
         var jwt = SignedJWT.parse(tokenResult.getContent().getToken());

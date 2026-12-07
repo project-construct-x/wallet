@@ -29,6 +29,10 @@ import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.identityhub.sts.accountservice.StsAccountServiceExtension.NAME;
 
 
+/**
+ * Provides the {@link StsAccountService} of the embedded STS, which keeps the accounts in the {@link StsAccountStore}
+ * and their client secrets in the {@link Vault}.
+ */
 @Extension(value = NAME)
 public class StsAccountServiceExtension implements ServiceExtension {
     public static final String NAME = "Local (embedded) STS Account Service Extension";
@@ -50,6 +54,6 @@ public class StsAccountServiceExtension implements ServiceExtension {
     public StsAccountService createAccountManager(ServiceExtensionContext context) {
         var monitor = context.getMonitor().withPrefix("STS-Account");
         monitor.info("This IdentityHub runtime contains an embedded SecureTokenService (STS) instance. That means ParticipantContexts and STS Accounts will be synchronized automatically.");
-        return new StsAccountServiceImpl(accountStore, transactionContext, vault, ofNullable(secretGenerator).orElseGet(RandomStringGenerator::new));
+        return new StsAccountServiceImpl(accountStore, transactionContext, vault, ofNullable(secretGenerator).orElseGet(RandomStringGenerator::new), monitor);
     }
 }

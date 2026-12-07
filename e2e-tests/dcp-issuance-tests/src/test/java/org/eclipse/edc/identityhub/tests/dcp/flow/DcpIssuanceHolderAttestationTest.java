@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Think-it GmbH - initial API and implementation
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
@@ -19,6 +20,7 @@ import io.restassured.http.Header;
 import jakarta.json.Json;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VcStatus;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.credentialservice.IdentityHub;
 import org.eclipse.edc.identityhub.tests.fixtures.issuerservice.IssuerService;
 import org.eclipse.edc.issuerservice.spi.issuance.model.CredentialDefinition;
@@ -45,7 +47,6 @@ import static jakarta.json.Json.createObjectBuilder;
 import static java.util.Collections.emptyMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
-import static org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat.VC1_0_JWT;
 import static org.eclipse.edc.identityhub.tests.dcp.TestData.IH_RUNTIME_NAME;
 import static org.eclipse.edc.identityhub.tests.dcp.TestData.ISSUER_RUNTIME_NAME;
 
@@ -72,7 +73,7 @@ public class DcpIssuanceHolderAttestationTest {
                             "attestationType", "holder",
                             "configuration", emptyMap()
                     ))
-                    .post("/v1beta/participants/{participantContextId}/attestations", issuerId)
+                    .post("/v1/participants/{participantContextId}/attestations", issuerId)
                     .then()
                     .log().ifValidationFails()
                     .statusCode(201);
@@ -89,7 +90,7 @@ public class DcpIssuanceHolderAttestationTest {
                                     "participant", Map.of("name", "Bob")
                             )
                     ))
-                    .post("/v1beta/participants/{participantContextId}/holders", issuerId)
+                    .post("/v1/participants/{participantContextId}/holders", issuerId)
                     .then()
                     .log().ifValidationFails()
                     .statusCode(201);
@@ -106,13 +107,12 @@ public class DcpIssuanceHolderAttestationTest {
                             "claim", "onboarding.signedDocuments",
                             "operator", "eq",
                             "value", true)))
-                    .participantContextId(participantId)
-                    .formatFrom(VC1_0_JWT)
+                    .participantContextId(issuerId)
+                    .profile("vc11-sl2021/jwt")
                     .build());
 
             var request = createObjectBuilder()
                     .add("issuerDid", issuerDid)
-                    .add("holderPid", "test-request-id")
                     .add("credentials", Json.createArrayBuilder()
                             .add(createObjectBuilder()
                                     .add("format", "VC1_0_JWT")
@@ -126,11 +126,11 @@ public class DcpIssuanceHolderAttestationTest {
                     .contentType(JSON)
                     .header(new Header("x-api-key", participantToken))
                     .body(request)
-                    .post("/v1beta/participants/%s/credentials/request".formatted(participantId))
+                    .post("/v1/participants/%s/credentials/request".formatted(participantId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(201)
-                    .header("Location", Matchers.endsWith("/credentials/request/test-request-id"));
+                    .header("Location", Matchers.containsString("/credentials/request/"));
 
             await().untilAsserted(() -> assertThat(identityHub.getCredentialsForParticipant(participantId))
                     .hasSize(1)
@@ -181,11 +181,11 @@ public class DcpIssuanceHolderAttestationTest {
     @Nested
     @PostgresqlIntegrationTest
     class Postgres implements Tests {
-
+        static final String ISSUER = "issuer";
+        static final String IDENTITY_HUB = "identityhub";
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String ISSUER = "issuer";
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension ISSUER_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -196,7 +196,6 @@ public class DcpIssuanceHolderAttestationTest {
                 .paramProvider(IssuerService.class, IssuerService::forContext)
                 .configurationProvider(() -> POSTGRESQL_EXTENSION.configFor(ISSUER))
                 .build();
-        private static final String IDENTITY_HUB = "identityhub";
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
@@ -213,6 +212,7 @@ public class DcpIssuanceHolderAttestationTest {
                 .paramProvider(IdentityHub.class, IdentityHub::forContext)
                 .configurationProvider(() -> POSTGRESQL_EXTENSION.configFor(IDENTITY_HUB))
                 .build();
+
     }
 
 }

@@ -23,7 +23,7 @@ dependencies {
     api(project(":spi:participant-context-spi"))
     api(libs.edc.spi.core)
 
-    testImplementation(libs.edc.lib.json)
+    testImplementation(libs.edc.lib.core)
     testFixturesImplementation(libs.edc.junit)
     testFixturesImplementation(libs.junit.jupiter.api)
 }

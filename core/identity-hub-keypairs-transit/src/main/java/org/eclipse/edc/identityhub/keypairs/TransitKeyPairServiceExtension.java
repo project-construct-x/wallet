@@ -28,9 +28,17 @@ import org.eclipse.edc.spi.system.ServiceExtension;
 import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
-import static org.eclipse.edc.identityhub.keypairs.TransitKeyPairServiceExtension.NAME;
+import java.time.Clock;
 
-@Extension(NAME)
+import static org.eclipse.edc.identityhub.keypairs.TransitKeyPairServiceExtension.NAME;
+import static org.eclipse.edc.identityhub.spi.keypair.KeyPairFeature.FEATURE_KEY;
+import static org.eclipse.edc.identityhub.spi.keypair.KeyPairFeature.TRANSIT;
+
+/**
+ * Provides the {@link TransitKeyPairService} as {@link KeyPairService} and subscribes it to
+ * {@link ParticipantContextDeleted} events. Only loaded if {@code edc.feature.keypairs} is set to {@code transit}.
+ */
+@Extension(value = NAME, featureKey = FEATURE_KEY, featureValue = TRANSIT)
 public class TransitKeyPairServiceExtension implements ServiceExtension {
     public static final String NAME = "Hashicorp Transit KeyPair Service Extension";
 
@@ -49,6 +57,8 @@ public class TransitKeyPairServiceExtension implements ServiceExtension {
 
     @Inject
     private TransitEngine transitEngine;
+    @Inject
+    private Clock clock;
 
 
     @Override
@@ -58,7 +68,7 @@ public class TransitKeyPairServiceExtension implements ServiceExtension {
 
     @Provider
     public KeyPairService createKeyPairService(ServiceExtensionContext context) {
-        var service = new TransitKeyPairService(keyPairResourceStore, context.getMonitor().withPrefix("KeyPairService"), keyPairObservable, transactionContext, participantContextService, transitEngine);
+        var service = new TransitKeyPairService(keyPairResourceStore, context.getMonitor().withPrefix("KeyPairService"), keyPairObservable, transactionContext, participantContextService, transitEngine, clock);
         eventRouter.registerSync(ParticipantContextDeleted.class, service);
         return service;
     }

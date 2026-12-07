@@ -63,6 +63,7 @@ import static java.lang.String.format;
 import static org.eclipse.edc.identityhub.spi.webcontext.IdentityHubApiContext.IDENTITY;
 import static org.eclipse.edc.identityhub.spi.webcontext.IdentityHubApiContext.IH_DID;
 import static org.eclipse.edc.identityhub.spi.webcontext.IdentityHubApiContext.STS;
+import static org.eclipse.edc.identityhub.tests.fixtures.RawCredentials.rawCredential;
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantResource.queryByParticipantContextId;
 
 /**
@@ -87,7 +88,7 @@ public abstract class AbstractIdentityHub {
     protected Function<Class<?>, ?> serviceLocator;
     protected Vault vault;
 
-    protected Duration interval = Duration.ofSeconds(1);
+    protected Duration interval = Duration.ofMillis(100);
     protected Duration timeout = Duration.ofSeconds(60);
 
     public Endpoint getStsEndpoint() {
@@ -98,10 +99,17 @@ public abstract class AbstractIdentityHub {
         return identityEndpoint.get();
     }
 
-    public abstract Service createServiceEndpoint(String participantContextId);
+    public abstract Service createServiceEndpoint(String participantContextId, String did);
 
     public String didFor(String participantContextId) {
-        var didLocation = format("%s%%3A%s", didEndpoint.get().getUrl().getHost(), didEndpoint.get().getUrl().getPort());
+        return didFor(didEndpoint.get().getUrl(), participantContextId);
+    }
+
+    /**
+     * The did:web DID of a participant context, whose DID document is served by the given DID endpoint.
+     */
+    public static String didFor(URI didEndpoint, String participantContextId) {
+        var didLocation = format("%s%%3A%s", didEndpoint.getHost(), didEndpoint.getPort());
         return format("did:web:%s:%s", didLocation, participantContextId);
     }
 
@@ -114,11 +122,11 @@ public abstract class AbstractIdentityHub {
     }
 
     public CreateParticipantContextResponse createParticipant(String participantContextId, String did) {
-        return createParticipant(participantContextId, did, createServiceEndpoint(participantContextId));
+        return createParticipant(participantContextId, did, createServiceEndpoint(participantContextId, did));
     }
 
     public CreateParticipantContextResponse createParticipant(String participantContextId, String did, String keyId) {
-        return createParticipant(participantContextId, did, keyId, List.of(), true, createServiceEndpoint(participantContextId));
+        return createParticipant(participantContextId, did, keyId, List.of(), true, createServiceEndpoint(participantContextId, did));
     }
 
     public CreateParticipantContextResponse createParticipant(String participantContextId, String did, String keyId, List<Service> services) {
@@ -130,11 +138,12 @@ public abstract class AbstractIdentityHub {
     }
 
     public CreateParticipantContextResponse createParticipant(String participantContextId, List<String> scopes, boolean isActive) {
-        return createParticipant(participantContextId, "did:web:" + participantContextId, participantContextId + "-key", scopes, isActive, createServiceEndpoint(participantContextId));
+        var did = "did:web:" + participantContextId;
+        return createParticipant(participantContextId, did, did + "#" + participantContextId + "-key", scopes, isActive, createServiceEndpoint(participantContextId, did));
     }
 
     public CreateParticipantContextResponse createParticipant(String participantContextId, String did, Service service) {
-        return createParticipant(participantContextId, did, participantContextId + "-key", List.of(), true, service);
+        return createParticipant(participantContextId, did, did + "#" + participantContextId + "-key", List.of(), true, service);
     }
 
     public CreateParticipantContextResponse createParticipant(String participantContextId, String did, String keyId, List<String> scopes, boolean isActive, Service service) {
@@ -229,14 +238,17 @@ public abstract class AbstractIdentityHub {
     }
 
     public KeyDescriptor.Builder createKeyDescriptor(String participantContextId) {
-        var keyId = "key-id-%s".formatted(UUID.randomUUID());
+        var keyName = "key-id-%s".formatted(UUID.randomUUID());
+        var did = participantContextService.getParticipantContext(participantContextId)
+                .map(IdentityHubParticipantContext::getDid)
+                .orElse(f -> "did:web:" + participantContextId);
         return KeyDescriptor.Builder.newInstance()
-                .keyId(keyId)
+                .keyId(did + "#" + keyName)
                 .usage(Set.of(KeyPairUsage.PRESENTATION_SIGNING))
                 .active(false)
                 .resourceId(UUID.randomUUID().toString())
                 .keyGeneratorParams(Map.of("algorithm", "EC", "curve", Curve.P_384.getStdName()))
-                .privateKeyAlias("%s-%s-alias".formatted(participantContextId, keyId));
+                .privateKeyAlias("%s-%s-alias".formatted(participantContextId, keyName));
     }
 
     public String storeCredential(VerifiableCredential credential, String participantContextId) {
@@ -246,7 +258,7 @@ public abstract class AbstractIdentityHub {
                 .participantContextId(participantContextId)
                 .holderId("holderId")
                 .issuerId("issuerId")
-                .credential(new VerifiableCredentialContainer("rawVc", CredentialFormat.VC1_0_JWT, credential))
+                .credential(new VerifiableCredentialContainer(rawCredential(credential, CredentialFormat.VC1_0_JWT), CredentialFormat.VC1_0_JWT, credential))
                 .build();
         credentialStore.create(resource).orElseThrow(f -> new EdcException(f.getFailureDetail()));
         return resource.getId();

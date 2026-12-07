@@ -18,11 +18,12 @@ plugins {
 
 dependencies {
     api(project(":spi:did-spi"))
-    implementation(libs.edc.lib.sql)
+    implementation(libs.edc.lib.core)
     implementation(libs.edc.sql.bootstrapper)
-    implementation(libs.edc.spi.transaction.datasource)
+    implementation(libs.edc.spi.core)
 
     testImplementation(testFixtures(project(":spi:did-spi")))
     testImplementation(testFixtures(libs.edc.sql.test.fixtures))
     testImplementation(libs.edc.junit)
+    testImplementation(libs.edc.transaction.local)
 }

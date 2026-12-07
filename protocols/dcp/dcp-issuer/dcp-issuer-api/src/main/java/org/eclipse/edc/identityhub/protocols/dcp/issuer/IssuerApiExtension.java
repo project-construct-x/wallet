@@ -14,11 +14,10 @@
 
 package org.eclipse.edc.identityhub.protocols.dcp.issuer;
 
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import jakarta.json.Json;
-import org.eclipse.edc.identityhub.protocols.dcp.issuer.api.v1beta.credentialrequest.CredentialRequestApiController;
-import org.eclipse.edc.identityhub.protocols.dcp.issuer.api.v1beta.credentialrequeststatus.CredentialRequestStatusApiController;
-import org.eclipse.edc.identityhub.protocols.dcp.issuer.api.v1beta.issuermetadata.IssuerMetadataApiController;
+import org.eclipse.edc.identityhub.protocols.dcp.issuer.api.v1.credentialrequest.CredentialRequestApiController;
+import org.eclipse.edc.identityhub.protocols.dcp.issuer.api.v1.credentialrequeststatus.CredentialRequestStatusApiController;
+import org.eclipse.edc.identityhub.protocols.dcp.issuer.api.v1.issuermetadata.IssuerMetadataApiController;
 import org.eclipse.edc.identityhub.protocols.dcp.issuer.spi.DcpIssuerMetadataService;
 import org.eclipse.edc.identityhub.protocols.dcp.issuer.spi.DcpIssuerService;
 import org.eclipse.edc.identityhub.protocols.dcp.spi.DcpHolderTokenVerifier;
@@ -29,6 +28,7 @@ import org.eclipse.edc.identityhub.protocols.dcp.transform.from.JsonObjectFromIs
 import org.eclipse.edc.identityhub.protocols.dcp.transform.to.JsonObjectToCredentialRequestMessageTransformer;
 import org.eclipse.edc.identityhub.protocols.dcp.validation.CredentialRequestMessageValidator;
 import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipantContextService;
+import org.eclipse.edc.identityhub.web.RequestBodySizeLimitFilter;
 import org.eclipse.edc.issuerservice.spi.issuance.process.IssuanceProcessService;
 import org.eclipse.edc.jsonld.spi.JsonLd;
 import org.eclipse.edc.jsonld.spi.JsonLdNamespace;
@@ -46,10 +46,13 @@ import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.transform.spi.TypeTransformerRegistry;
 import org.eclipse.edc.validator.spi.JsonObjectValidatorRegistry;
 import org.eclipse.edc.web.jersey.providers.jsonld.JerseyJsonLdInterceptor;
+import org.eclipse.edc.web.jersey.providers.jsonld.JsonMapperProvider;
+import org.eclipse.edc.web.jersey.providers.jsonld.JsonObjectMessageBodyReader;
 import org.eclipse.edc.web.jersey.providers.jsonld.ObjectMapperProvider;
 import org.eclipse.edc.web.spi.WebService;
 import org.eclipse.edc.web.spi.configuration.PortMapping;
 import org.eclipse.edc.web.spi.configuration.PortMappingRegistry;
+import tools.jackson.databind.DeserializationFeature;
 
 import java.io.IOException;
 import java.util.Map;
@@ -63,6 +66,13 @@ import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialRequ
 import static org.eclipse.edc.identityhub.spi.webcontext.IdentityHubApiContext.ISSUANCE_API;
 import static org.eclipse.edc.spi.constants.CoreConstants.JSON_LD;
 
+/**
+ * Sets up the {@code issuance} web context with the DCP Issuer APIs: registers its port mapping, a
+ * {@link RequestBodySizeLimitFilter}, the JSON-LD providers and the controllers of the Credential Request, Credential
+ * Request Status and Issuer Metadata APIs. Also registers the DCP transformers these use, the
+ * {@link CredentialRequestMessageValidator}, the DCP v1.0 JSON-LD context for the {@code dcp-api:v1.0} scope and the
+ * version records from {@code issuer-api-version.json}.
+ */
 @Extension(value = NAME)
 public class IssuerApiExtension implements ServiceExtension {
     public static final String NAME = "Issuer API extension";
@@ -114,10 +124,15 @@ public class IssuerApiExtension implements ServiceExtension {
         registerTransformers(dcpRegistry, DSPACE_DCP_NAMESPACE_V_1_0);
         registerValidators(DSPACE_DCP_NAMESPACE_V_1_0);
 
-        webService.registerResource(ISSUANCE_API, new CredentialRequestApiController(participantContextService, dcpIssuerService, dcpHolderTokenVerifier, validatorRegistry, dcpRegistry, DSPACE_DCP_NAMESPACE_V_1_0));
-        webService.registerResource(ISSUANCE_API, new CredentialRequestStatusApiController(participantContextService, dcpHolderTokenVerifier, issuanceProcessService, dcpRegistry));
+        webService.registerResource(ISSUANCE_API, new RequestBodySizeLimitFilter(apiConfiguration.maxBodySize()));
+        webService.registerResource(ISSUANCE_API, new JsonObjectMessageBodyReader(jsonLd, typeManager, JSON_LD, null));
+
+        webService.registerResource(ISSUANCE_API, new CredentialRequestApiController(participantContextService, dcpIssuerService, dcpHolderTokenVerifier, validatorRegistry, dcpRegistry, DSPACE_DCP_NAMESPACE_V_1_0,
+                context.getMonitor().withPrefix("CredentialRequestAPI")));
+        webService.registerResource(ISSUANCE_API, new CredentialRequestStatusApiController(participantContextService, dcpHolderTokenVerifier, issuanceProcessService, dcpRegistry, context.getMonitor().withPrefix("CredentialRequestStatusAPI")));
         webService.registerResource(ISSUANCE_API, new IssuerMetadataApiController(participantContextService, issuerMetadataService, dcpRegistry));
 
+        webService.registerResource(ISSUANCE_API, new JsonMapperProvider(typeManager, JSON_LD));
         webService.registerResource(ISSUANCE_API, new ObjectMapperProvider(typeManager, JSON_LD));
         webService.registerResource(ISSUANCE_API, new JerseyJsonLdInterceptor(jsonLd, typeManager, JSON_LD, DCP_SCOPE_V_1_0));
 
@@ -133,7 +148,7 @@ public class IssuerApiExtension implements ServiceExtension {
         dcpRegistry.register(new JsonObjectFromCredentialRequestStatusTransformer(namespace, builderFactory));
         dcpRegistry.register(new JsonObjectFromIssuerMetadataTransformer(namespace));
         dcpRegistry.register(new JsonObjectFromCredentialObjectTransformer(typeManager, JSON_LD, namespace));
-        dcpRegistry.register(new JsonObjectFromCredentialOfferMessageTransformer(namespace));
+        dcpRegistry.register(new JsonObjectFromCredentialOfferMessageTransformer(namespace, builderFactory));
 
         // to
         dcpRegistry.register(new JsonObjectToCredentialRequestMessageTransformer(typeManager, JSON_LD, namespace));
@@ -150,8 +165,9 @@ public class IssuerApiExtension implements ServiceExtension {
                 throw new EdcException("Version file '%s' not found or not readable.".formatted(API_VERSION_JSON_FILE));
             }
             Stream.of(typeManager.getMapper()
-                            .enable(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
-                            .readValue(versionContent, VersionRecord[].class))
+                            .readerFor(VersionRecord[].class)
+                            .with(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY)
+                            .<VersionRecord[]>readValue(versionContent))
                     .forEach(vr -> apiVersionService.addRecord("issuer-api", vr));
         } catch (IOException e) {
             throw new EdcException(e);
@@ -163,7 +179,10 @@ public class IssuerApiExtension implements ServiceExtension {
             @Setting(key = "web.http." + ISSUANCE_API + ".port", description = "Port for " + ISSUANCE_API + " api context", defaultValue = 13132 + "")
             int port,
             @Setting(key = "web.http." + ISSUANCE_API + ".path", description = "Path for " + ISSUANCE_API + " api context", defaultValue = "/api/issuance")
-            String path
+            String path,
+            @Setting(key = "web.http." + ISSUANCE_API + ".maxbodysize", description = "Maximum size in bytes of request bodies accepted by the " + ISSUANCE_API + " api context. Larger requests are rejected with 413.",
+                    defaultValue = RequestBodySizeLimitFilter.DEFAULT_MAX_REQUEST_BODY_SIZE + "")
+            long maxBodySize
     ) {
 
     }

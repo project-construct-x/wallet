@@ -62,6 +62,7 @@ public class CredentialOffer extends StatefulEntity<CredentialOffer> {
                 .stateTimestamp(stateTimestamp)
                 .traceContext(Map.copyOf(traceContext))
                 .issuer(issuer)
+                .version(version)
                 .build();
     }
 
@@ -95,6 +96,9 @@ public class CredentialOffer extends StatefulEntity<CredentialOffer> {
         return id.equals(that.getId());
     }
 
+    /**
+     * Sets the state to the given status. The state count and the state timestamp are left unchanged.
+     */
     public void transition(CredentialOfferStatus credentialOfferStatus) {
         state = credentialOfferStatus.code();
     }

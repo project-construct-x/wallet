@@ -22,6 +22,7 @@ import com.nimbusds.jose.util.Base64URL;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.instrumentation.annotations.WithSpan;
 import org.eclipse.edc.identityhub.spi.keypair.KeyPairService;
+import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairEventListener;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairObservable;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairResource;
 import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairState;
@@ -48,21 +49,30 @@ import org.eclipse.edc.transaction.spi.TransactionContext;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-import java.time.Instant;
+import java.time.Clock;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static java.util.Optional.ofNullable;
+import static org.eclipse.edc.identityhub.transit.TransitEngine.KEY_NAME_SEPARATOR;
 import static org.eclipse.edc.identityhub.transit.TransitEngine.SUPPORTED_KEY_TYPES;
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantContextState.ACTIVATED;
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantContextState.CREATED;
 import static org.eclipse.edc.participantcontext.spi.types.ParticipantResource.queryByParticipantContextId;
 import static org.eclipse.edc.spi.result.ServiceResult.success;
 
+/**
+ * {@link KeyPairService} that generates and keeps the private keys in the Transit secrets engine of HashiCorp Vault,
+ * using the {@link TransitEngine}. Key pairs are stored in the {@link KeyPairResourceStore}, with the name of their
+ * Transit key as private key alias. Importing keys is not supported. Rotating or revoking a key pair rotates its
+ * Transit key and adds an active successor key pair for the new key version.
+ */
 public class TransitKeyPairService implements KeyPairService, EventSubscriber {
     public static final String DEFAULT_KEY_TYPE = "ed25519";
     private final KeyPairResourceStore keyPairResourceStore;
@@ -71,14 +81,17 @@ public class TransitKeyPairService implements KeyPairService, EventSubscriber {
     private final TransactionContext transactionContext;
     private final ParticipantContextStore participantContextService;
     private final TransitEngine transitEngine;
+    private final Clock clock;
 
-    public TransitKeyPairService(KeyPairResourceStore keyPairResourceStore, Monitor monitor, KeyPairObservable observable, TransactionContext transactionContext, ParticipantContextStore participantContextService, TransitEngine transitEngine) {
+    public TransitKeyPairService(KeyPairResourceStore keyPairResourceStore, Monitor monitor, KeyPairObservable observable, TransactionContext transactionContext,
+                                 ParticipantContextStore participantContextService, TransitEngine transitEngine, Clock clock) {
         this.keyPairResourceStore = keyPairResourceStore;
         this.monitor = monitor;
         this.observable = observable;
         this.transactionContext = transactionContext;
         this.participantContextService = participantContextService;
         this.transitEngine = transitEngine;
+        this.clock = clock;
     }
 
     private static @NotNull String generateKeyName(String participantContextId, String keyId) {
@@ -92,6 +105,10 @@ public class TransitKeyPairService implements KeyPairService, EventSubscriber {
         if ((keyDescriptor.getPublicKeyJwk() != null && !keyDescriptor.getPublicKeyJwk().isEmpty()) || keyDescriptor.getPublicKeyPem() != null) {
             return ServiceResult.badRequest("Importing externally generated keys into the KeyPairService is not supported.");
         }
+        // the alias is the last segment of the Transit key name, c.f. TransitEngine#keyName
+        if (keyDescriptor.getPrivateKeyAlias().contains(KEY_NAME_SEPARATOR)) {
+            return ServiceResult.badRequest("The privateKeyAlias '%s' must not contain '%s'.".formatted(keyDescriptor.getPrivateKeyAlias(), KEY_NAME_SEPARATOR));
+        }
 
         return transactionContext.execute(() -> {
 
@@ -99,6 +116,11 @@ public class TransitKeyPairService implements KeyPairService, EventSubscriber {
 
             if (result.failed()) {
                 return result.mapEmpty();
+            }
+
+            var keyIdResult = checkKeyIdAvailable(participantContextId, keyDescriptor.getKeyId(), null);
+            if (keyIdResult.failed()) {
+                return keyIdResult;
             }
 
             // generate key using Hashicorp Transit
@@ -111,144 +133,143 @@ public class TransitKeyPairService implements KeyPairService, EventSubscriber {
             }
 
             var keyName = generateKeyName(participantContextId, keyDescriptor.getPrivateKeyAlias());
-            var keyResult = transitEngine.generateKey(keyName, type);
+            // an existing key is never taken over: it belongs to another key pair, which would then share its key material
+            if (transitEngine.getKey(participantContextId, keyName).succeeded()) {
+                return ServiceResult.conflict("A Transit key with name '%s' already exists.".formatted(keyName));
+            }
+            var keyResult = transitEngine.generateKey(participantContextId, keyName, type);
             if (keyResult.failed()) {
                 return ServiceResult.from(keyResult.mapEmpty());
             }
 
-            var publicKey = keyResult.getContent().getLatestVersion();
-            if (publicKey.failed()) {
-                return ServiceResult.from(publicKey.mapEmpty());
+            // Transit is not part of the transaction, so the new key is deleted again if the key pair is not added after all
+            KeyPairResource newResource;
+            StoreResult<Void> createResult;
+            try {
+                var publicKey = keyResult.getContent().getLatestVersion();
+                if (publicKey.failed()) {
+                    discardKey(participantContextId, keyName);
+                    return ServiceResult.from(publicKey.mapEmpty());
+                }
+
+                newResource = KeyPairResource.Builder.newInstance()
+                        .usage(keyDescriptor.getUsage())
+                        .id(keyDescriptor.getResourceId())
+                        .keyId(keyDescriptor.getKeyId())
+                        .state(keyDescriptor.isActive() ? KeyPairState.ACTIVATED : KeyPairState.CREATED)
+                        .isDefaultPair(makeDefault)
+                        .privateKeyAlias(keyName)
+                        .serializedPublicKey(decodePublicKeyToJwk(publicKey.getContent().getPublicKey()))
+                        .timestamp(clock.millis())
+                        .participantContextId(participantContextId)
+                        .keyContext(keyDescriptor.getType())
+                        .build();
+                createResult = keyPairResourceStore.create(newResource);
+            } catch (RuntimeException e) {
+                discardKey(participantContextId, keyName);
+                throw e;
+            }
+            if (createResult.failed()) {
+                discardKey(participantContextId, keyName);
+                return ServiceResult.from(createResult);
             }
 
-            var newResource = KeyPairResource.Builder.newInstance()
-                    .usage(keyDescriptor.getUsage())
-                    .id(keyDescriptor.getResourceId())
-                    .keyId(keyDescriptor.getKeyId())
-                    .state(keyDescriptor.isActive() ? KeyPairState.ACTIVATED : KeyPairState.CREATED)
-                    .isDefaultPair(makeDefault)
-                    .privateKeyAlias(keyName)
-                    .serializedPublicKey(decodePublicKeyToJwk(publicKey.getContent().getPublicKey()))
-                    .timestamp(Instant.now().toEpochMilli())
-                    .participantContextId(participantContextId)
-                    .keyContext(keyDescriptor.getType())
-                    .build();
-
-            return ServiceResult.from(keyPairResourceStore.create(newResource))
-                    .onSuccess(v -> observable.invokeForEach(l -> {
-                        l.added(newResource, keyDescriptor.getType());
-                        // must emit the activate event, so that downstream services get notified
-                        if (keyDescriptor.isActive()) {
-                            l.activated(newResource, keyDescriptor.getType());
-                        }
-                    }));
+            observable.invokeForEach(l -> {
+                l.added(newResource, keyDescriptor.getType());
+                // must emit the activate event, so that downstream services get notified
+                if (keyDescriptor.isActive()) {
+                    l.activated(newResource, keyDescriptor.getType());
+                }
+            });
+            return success();
         });
+    }
+
+    @Override
+    public void discardKeyMaterial(String participantContextId, KeyDescriptor keyDescriptor) {
+        // addKeyPair always generates the key in Transit, importing a key is not supported
+        discardKey(participantContextId, generateKeyName(participantContextId, keyDescriptor.getPrivateKeyAlias()));
     }
 
     @Override
     @WithSpan(value = "keypairs.rotate", kind = SpanKind.INTERNAL)
     public ServiceResult<Void> rotateKeyPair(String oldId, @Nullable KeyDescriptor newKeyDesc, long duration) {
-        return transactionContext.execute(() -> {
-            var oldKey = findById(oldId);
-            if (oldKey == null) {
-                return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(oldId));
-            }
+        try {
+            return transactionContext.execute(() -> {
+                var oldKey = findById(oldId);
+                if (oldKey == null) {
+                    return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(oldId));
+                }
 
-            var participantContextId = oldKey.getParticipantContextId();
+                var participantContextId = oldKey.getParticipantContextId();
 
-            // deactivate the old key
-            oldKey.rotate(duration);
+                if (newKeyDesc != null) {
+                    // a rotated key stays in the DID document, so its successor cannot have the same key ID. This is checked
+                    // before anything is changed, so that a rejected successor does not leave the old key rotated. Without a
+                    // successor descriptor, the successor deliberately keeps the old key ID, c.f. DidDocumentService
+                    var keyIdResult = checkKeyIdAvailable(participantContextId, newKeyDesc.getKeyId(), null);
+                    if (keyIdResult.failed()) {
+                        return keyIdResult;
+                    }
+                }
 
-            var res = keyPairResourceStore.update(oldKey);
-            if (res.failed()) {
-                return ServiceResult.from(res);
-            }
+                // have Transit rotate the key, and create a copy of the keypairResource
+                var keyName = oldKey.getPrivateKeyAlias();
+                var rotateResult = transitEngine.rotateKey(participantContextId, keyName);
+                if (rotateResult.failed()) {
+                    return ServiceResult.from(rotateResult);
+                }
+                var keyVersion = transitEngine.getKey(participantContextId, keyName)
+                        .compose(tkd -> transitEngine.setMinEncryptionKeyVersion(participantContextId, keyName, tkd.getData().getLatestVersion()).compose(u -> Result.success(tkd)))
+                        .compose(TransitKeyDescriptor::getLatestVersion);
 
-            // have Transit rotate the key, and create a copy of the keypairResource
-
-            var keyName = oldKey.getPrivateKeyAlias();
-            var transitRotateResult = transitEngine.rotateKey(keyName)
-                    .compose(u -> transitEngine.getKey(keyName))
-                    .compose(tkd -> transitEngine.setMinEncryptionKeyVersion(keyName, tkd.getData().getLatestVersion()).compose(u -> Result.success(tkd)))
-                    .compose(TransitKeyDescriptor::getLatestVersion);
-
-            if (transitRotateResult.failed()) {
-                return ServiceResult.from(transitRotateResult.mapFailure());
-            }
-            var keyVersion = transitRotateResult.getContent();
-            var newKeyPairResource = KeyPairResource.Builder.newInstance()
-                    .usage(oldKey.getUsage())
-                    .id(ofNullable(newKeyDesc).map(KeyDescriptor::getResourceId).orElse(UUID.randomUUID().toString()))
-                    .keyId(ofNullable(newKeyDesc).map(KeyDescriptor::getKeyId).orElse(oldKey.getKeyId()))
-                    .state(KeyPairState.ACTIVATED)
-                    .isDefaultPair(true)
-                    .privateKeyAlias(keyName)
-                    .serializedPublicKey(decodePublicKeyToJwk(keyVersion.getPublicKey()))
-                    .timestamp(Instant.now().toEpochMilli())
-                    .participantContextId(participantContextId)
-                    .keyContext(oldKey.getKeyContext())
-                    .build();
-
-            var storeResult = keyPairResourceStore.create(newKeyPairResource)
-                    .onSuccess(v -> observable.invokeForEach(l -> {
-                        l.rotated(oldKey, newKeyDesc);
-                        l.added(newKeyPairResource, oldKey.getKeyContext());
-                        l.activated(newKeyPairResource, oldKey.getKeyContext());
-                    }));
-            return ServiceResult.from(storeResult);
-        });
+                return recordKeyChange(oldKey, newKeyDesc, keyVersion, key -> key.rotate(duration), (listener, key) -> listener.rotated(key, newKeyDesc));
+            });
+        } catch (RollbackException e) {
+            return e.failure();
+        }
     }
 
     @Override
     @WithSpan(value = "keypairs.revoke", kind = SpanKind.INTERNAL)
     public ServiceResult<Void> revokeKey(String id, @Nullable KeyDescriptor newKeyDesc) {
-        return transactionContext.execute(() -> {
+        try {
+            return transactionContext.execute(() -> {
 
-            var oldKey = findById(id);
-            if (oldKey == null) {
-                return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(id));
-            }
+                var oldKey = findById(id);
+                if (oldKey == null) {
+                    return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(id));
+                }
 
-            var participantContextId = oldKey.getParticipantContextId();
+                var participantContextId = oldKey.getParticipantContextId();
 
-            // mark the old key as "revoked"
-            oldKey.revoke();
-            var res = keyPairResourceStore.update(oldKey);
-            if (res.failed()) {
-                return ServiceResult.from(res);
-            }
+                if (newKeyDesc != null) {
+                    // a revoked key is removed from the DID document, so its successor may reuse its key ID. This is checked
+                    // before anything is changed, so that a rejected successor does not leave the old key revoked
+                    var keyIdResult = checkKeyIdAvailable(participantContextId, newKeyDesc.getKeyId(), oldKey.getId());
+                    if (keyIdResult.failed()) {
+                        return keyIdResult;
+                    }
+                }
 
-            // there is no "revoke" action in Transit, so we rotate the key and trim to the latest version
-            var keyName = oldKey.getPrivateKeyAlias();
-            var transitResult = transitEngine.rotateKey(keyName)
-                    .compose(u -> transitEngine.getKey(keyName))
-                    .compose(tkd -> transitEngine.setMinEncryptionKeyVersion(keyName, tkd.getData().getLatestVersion())
-                            .compose(u -> transitEngine.setMinDecryptionKeyVersion(keyName, tkd.getData().getLatestVersion()))
-                            .compose(u -> transitEngine.setMinAvailableVersion(keyName, tkd.getData().getLatestVersion()))
-                            .compose(u -> Result.success(tkd)))
-                    .compose(TransitKeyDescriptor::getLatestVersion)
-                    .map(latestVersion ->
-                            KeyPairResource.Builder.newInstance()
-                                    .usage(oldKey.getUsage())
-                                    .id(ofNullable(newKeyDesc).map(KeyDescriptor::getResourceId).orElse(UUID.randomUUID().toString()))
-                                    .keyId(ofNullable(newKeyDesc).map(KeyDescriptor::getKeyId).orElse(oldKey.getKeyId()))
-                                    .state(KeyPairState.ACTIVATED)
-                                    .isDefaultPair(true)
-                                    .privateKeyAlias(keyName)
-                                    .serializedPublicKey(decodePublicKeyToJwk(latestVersion.getPublicKey()))
-                                    .timestamp(Instant.now().toEpochMilli())
-                                    .participantContextId(participantContextId)
-                                    .keyContext(oldKey.getKeyContext())
-                                    .build());
+                // there is no "revoke" action in Transit, so we rotate the key and trim to the latest version
+                var keyName = oldKey.getPrivateKeyAlias();
+                var rotateResult = transitEngine.rotateKey(participantContextId, keyName);
+                if (rotateResult.failed()) {
+                    return ServiceResult.from(rotateResult);
+                }
+                var keyVersion = transitEngine.getKey(participantContextId, keyName)
+                        .compose(tkd -> transitEngine.setMinEncryptionKeyVersion(participantContextId, keyName, tkd.getData().getLatestVersion())
+                                .compose(u -> transitEngine.setMinDecryptionKeyVersion(participantContextId, keyName, tkd.getData().getLatestVersion()))
+                                .compose(u -> transitEngine.setMinAvailableVersion(participantContextId, keyName, tkd.getData().getLatestVersion()))
+                                .compose(u -> Result.success(tkd)))
+                        .compose(TransitKeyDescriptor::getLatestVersion);
 
-            // ... and finally create the new keypair resource
-            if (transitResult.succeeded()) {
-                return ServiceResult.from(keyPairResourceStore.create(transitResult.getContent()))
-                        .onSuccess(v -> observable.invokeForEach(l -> l.revoked(oldKey, newKeyDesc)));
-            }
-            return ServiceResult.from(transitResult.mapFailure());
-
-        });
+                return recordKeyChange(oldKey, newKeyDesc, keyVersion, KeyPairResource::revoke, (listener, key) -> listener.revoked(key, newKeyDesc));
+            });
+        } catch (RollbackException e) {
+            return e.failure();
+        }
     }
 
     @Override
@@ -264,6 +285,10 @@ public class TransitKeyPairService implements KeyPairService, EventSubscriber {
             var existingKeyPair = findById(keyPairResourceId);
             if (existingKeyPair == null) {
                 return ServiceResult.notFound("A KeyPairResource with ID '%s' does not exist.".formatted(keyPairResourceId));
+            }
+            if (existingKeyPair.getState() == KeyPairState.ACTIVATED.code()) {
+                // the key pair is in the DID document already, activating it again must not add it a second time
+                return success();
             }
             return activateKeyPair(existingKeyPair);
         });
@@ -338,18 +363,15 @@ public class TransitKeyPairService implements KeyPairService, EventSubscriber {
      * @return {@link ServiceResult#success()} if the participant context exists, and is in one of the allowed states, a failure otherwise.
      */
     private ServiceResult<Void> checkParticipantState(String participantContextId) {
-        var result = ServiceResult.from(participantContextService.query(queryByParticipantContextId(participantContextId).build()))
-                .compose(list -> list.stream().findFirst()
-                        .map(pc -> {
-                            var state = pc.getStateAsEnum();
-                            if (!List.of(ACTIVATED, CREATED).contains(state)) {
-                                return ServiceResult.badRequest("To add a key pair, the ParticipantContext with ID '%s' must be in state %s or %s but was %s."
-                                        .formatted(participantContextId, ACTIVATED, CREATED, state));
-                            }
-                            return success();
-                        })
-                        .orElse(ServiceResult.notFound("No ParticipantContext with ID '%s' was found.".formatted(participantContextId))));
-        return result.mapEmpty();
+        return ServiceResult.from(participantContextService.findById(participantContextId))
+                .compose(participantContext -> {
+                    var state = participantContext.getStateAsEnum();
+                    if (!List.of(ACTIVATED, CREATED).contains(state)) {
+                        return ServiceResult.badRequest("To add a key pair, the ParticipantContext with ID '%s' must be in state %s or %s but was %s."
+                                .formatted(participantContextId, ACTIVATED, CREATED, state));
+                    }
+                    return success();
+                });
     }
 
     private @NotNull ServiceResult<Void> activateKeyPair(KeyPairResource existingKeyPair) {
@@ -371,7 +393,7 @@ public class TransitKeyPairService implements KeyPairService, EventSubscriber {
                     .compose(list -> {
                         var errors = list.stream()
                                 .map(r -> keyPairResourceStore.deleteById(r.getId())
-                                        .onSuccess(v -> transitEngine.deleteKey(r.getPrivateKeyAlias())
+                                        .onSuccess(v -> transitEngine.deleteKey(r.getParticipantContextId(), r.getPrivateKeyAlias())
                                                 .onFailure(f -> monitor.warning("Failed to delete key '%s' from Vault Transit engine: %s".formatted(r.getPrivateKeyAlias(), f.getFailureDetail())))))
                                 .filter(StoreResult::failed)
                                 .map(AbstractResult::getFailureDetail)
@@ -386,9 +408,134 @@ public class TransitKeyPairService implements KeyPairService, EventSubscriber {
         });
     }
 
+    /**
+     * A key ID identifies the verification method of its key pair in the DID document, so it must not be shared with another
+     * key pair of the participant context that is, or may become, part of the DID document, i.e. one that is not revoked.
+     *
+     * @param exceptKeyPairId the ID of a key pair that is about to be revoked, so that its key ID may be reused, or null
+     * @return A successful result if the key ID is available, or an error result otherwise
+     */
+    private ServiceResult<Void> checkKeyIdAvailable(String participantContextId, String keyId, @Nullable String exceptKeyPairId) {
+        var keyIdForm = checkKeyIdForm(participantContextId, keyId);
+        if (keyIdForm.failed()) {
+            return keyIdForm;
+        }
+        var query = queryByParticipantContextId(participantContextId)
+                .filter(new Criterion("keyId", "=", keyId))
+                .build();
+        var existingKeyPairs = keyPairResourceStore.query(query);
+        if (existingKeyPairs.failed()) {
+            return ServiceResult.fromFailure(existingKeyPairs);
+        }
+        var inUse = existingKeyPairs.getContent().stream()
+                .filter(keyPair -> !keyPair.getId().equals(exceptKeyPairId))
+                .anyMatch(keyPair -> keyPair.getState() != KeyPairState.REVOKED.code());
+        return inUse
+                ? ServiceResult.conflict("A key pair with key ID '%s' already exists for participant context '%s'.".formatted(keyId, participantContextId))
+                : success();
+    }
+
+    /**
+     * Checks that the key ID is a DID URL of the participant's DID, c.f. {@link KeyIdValidator}.
+     */
+    private ServiceResult<Void> checkKeyIdForm(String participantContextId, String keyId) {
+        return ServiceResult.from(participantContextService.findById(participantContextId))
+                .compose(participantContext -> new KeyIdValidator(participantContext.getIdentity()).validate(keyId)
+                        .flatMap(result -> result.succeeded() ? success() : ServiceResult.badRequest(result.getFailureDetail())));
+    }
+
+    /**
+     * Records that the Transit key of a key pair was rotated, by adding a successor with the new key version, and taking the
+     * old key pair out of use.
+     * <p>
+     * Transit cannot undo a rotation, so it happens before anything is written to the database. If recording it fails, the
+     * transaction is rolled back all the same, so that the old key pair is not taken out of use without its successor. The
+     * key pairs then lag behind Transit, which signs with the latest key version, while the DID document still has the
+     * previous one, so that signatures fail until they are reconciled manually.
+     *
+     * @param takeOutOfUse rotates or revokes the old key pair
+     * @param announce     emits the event about the old key pair
+     */
+    private ServiceResult<Void> recordKeyChange(KeyPairResource oldKey, @Nullable KeyDescriptor newKeyDesc, Result<TransitKeyDescriptor.KeyVersion> keyVersion,
+                                                Consumer<KeyPairResource> takeOutOfUse, BiConsumer<KeyPairEventListener, KeyPairResource> announce) {
+        if (keyVersion.failed()) {
+            reportUnrecordedKeyChange(oldKey, keyVersion.getFailureDetail());
+            return ServiceResult.from(keyVersion.mapEmpty());
+        }
+
+        KeyPairResource successor;
+        StoreResult<Void> result;
+        try {
+            successor = KeyPairResource.Builder.newInstance()
+                    .usage(oldKey.getUsage())
+                    .id(ofNullable(newKeyDesc).map(KeyDescriptor::getResourceId).orElse(UUID.randomUUID().toString()))
+                    .keyId(ofNullable(newKeyDesc).map(KeyDescriptor::getKeyId).orElse(oldKey.getKeyId()))
+                    .state(KeyPairState.ACTIVATED)
+                    .isDefaultPair(true)
+                    // the successor is a new version of the same Transit key, so the alias of the successor descriptor is not used
+                    .privateKeyAlias(oldKey.getPrivateKeyAlias())
+                    .serializedPublicKey(decodePublicKeyToJwk(keyVersion.getContent().getPublicKey()))
+                    .timestamp(clock.millis())
+                    .participantContextId(oldKey.getParticipantContextId())
+                    .keyContext(oldKey.getKeyContext())
+                    .build();
+            takeOutOfUse.accept(oldKey);
+            // the old key pair is written first, because the successor may have its key ID
+            var updateResult = keyPairResourceStore.update(oldKey);
+            result = updateResult.failed() ? updateResult : keyPairResourceStore.create(successor);
+        } catch (RuntimeException e) {
+            reportUnrecordedKeyChange(oldKey, e.getMessage());
+            throw e;
+        }
+        if (result.failed()) {
+            reportUnrecordedKeyChange(oldKey, result.getFailureDetail());
+            throw new RollbackException(ServiceResult.fromFailure(result));
+        }
+
+        // the successor is announced after the old key pair, because it may have the same key ID: without a successor
+        // descriptor, it keeps the old key ID, and a revoked key pair is removed from the DID document
+        observable.invokeForEach(l -> {
+            announce.accept(l, oldKey);
+            l.added(successor, oldKey.getKeyContext());
+            l.activated(successor, oldKey.getKeyContext());
+        });
+        return success();
+    }
+
+    private void reportUnrecordedKeyChange(KeyPairResource oldKey, String failureDetail) {
+        monitor.severe(("The Transit key '%s' of key pair '%s' was rotated, but the key pairs could not be updated: %s. Signatures fail " +
+                "verification until the key pairs are reconciled with the Transit key manually.").formatted(oldKey.getPrivateKeyAlias(), oldKey.getId(), failureDetail));
+    }
+
+    /**
+     * Deletes a Transit key whose key pair is not added after all.
+     */
+    private void discardKey(String participantContextId, String keyName) {
+        transitEngine.deleteKey(participantContextId, keyName)
+                .onFailure(f -> monitor.warning("Failed to delete the Transit key '%s' of a key pair that was not added, it must be deleted manually: %s"
+                        .formatted(keyName, f.getFailureDetail())));
+    }
+
     private KeyPairResource findById(String oldId) {
         var q = QuerySpec.Builder.newInstance()
                 .filter(new Criterion("id", "=", oldId)).build();
         return keyPairResourceStore.query(q).map(list -> list.stream().findFirst().orElse(null)).orElse(f -> null);
+    }
+
+    /**
+     * Rolls back the record of a key change that could not be written completely, and carries its failure out of the
+     * transaction.
+     */
+    private static class RollbackException extends EdcException {
+        private final ServiceResult<Void> failure;
+
+        RollbackException(ServiceResult<Void> failure) {
+            super(failure.getFailureDetail());
+            this.failure = failure;
+        }
+
+        ServiceResult<Void> failure() {
+            return failure;
+        }
     }
 }

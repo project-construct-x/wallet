@@ -42,7 +42,6 @@ import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCre
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VerifiableCredentialResource;
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
 import org.eclipse.edc.spi.query.Criterion;
-import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.result.ServiceResult;
 import org.eclipse.edc.transform.spi.TypeTransformerRegistry;
 import org.eclipse.edc.util.string.StringUtils;
@@ -52,6 +51,7 @@ import org.eclipse.edc.web.spi.exception.ValidationFailureException;
 import org.jetbrains.annotations.Nullable;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Map;
 import java.util.UUID;
@@ -59,12 +59,21 @@ import java.util.UUID;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.identityhub.spi.authorization.AuthorizationResultHandler.exceptionMapper;
+import static org.eclipse.edc.identityhub.store.QueryPages.forEachPage;
+import static org.eclipse.edc.participantcontext.spi.types.ParticipantResource.queryByParticipantContextId;
 import static org.eclipse.edc.spi.result.ServiceResult.badRequest;
 
+/**
+ * Serves the {@link VerifiableCredentialsApi} under {@code /v1/participants/{participantContextId}/credentials}. The
+ * endpoints require the {@code identity-api:credentials:read} or {@code identity-api:credentials:write} scope, and
+ * access to the credentials of that participant context is authorized by the {@link AuthorizationService}.
+ */
 @Consumes(APPLICATION_JSON)
 @Produces(APPLICATION_JSON)
-@Path(Versions.UNSTABLE + "/participants/{participantContextId}/credentials")
+@Path(Versions.STABLE + "/participants/{participantContextId}/credentials")
 public class VerifiableCredentialsApiController implements VerifiableCredentialsApi {
+
+    private static final int PAGE_SIZE = 100;
 
     private final CredentialStore credentialStore;
     private final AuthorizationService authorizationService;
@@ -95,9 +104,8 @@ public class VerifiableCredentialsApiController implements VerifiableCredentials
         authorizationService.authorize(securityContext, participantContextId, id, VerifiableCredentialResource.class)
                 .orElseThrow(exceptionMapper(VerifiableCredentialResource.class, id));
 
-        var result = credentialStore.query(QuerySpec.Builder.newInstance().filter(new Criterion("id", "=", id)).build())
-                .orElseThrow(InvalidRequestException::new);
-        return result.stream().findFirst().orElseThrow(() -> new ObjectNotFoundException(VerifiableCredentialResource.class, id));
+        return credentialStore.findById(participantContextId, id)
+                .orElseThrow(f -> new ObjectNotFoundException(VerifiableCredentialResource.class, id));
     }
 
     @POST
@@ -105,6 +113,9 @@ public class VerifiableCredentialsApiController implements VerifiableCredentials
     @Override
     public void addCredential(@PathParam("participantContextId") String participantContextId, VerifiableCredentialManifest manifest, @Context SecurityContext securityContext) {
         validator.validate(manifest).orElseThrow(ValidationFailureException::new);
+        if (!participantContextId.equals(manifest.getParticipantContextId())) {
+            throw new InvalidRequestException(PARTICIPANT_CONTEXT_ID_MISMATCH);
+        }
 
         authorizationService.authorize(securityContext, participantContextId, participantContextId, IdentityHubParticipantContext.class)
                 .compose(u -> typeTransformerRegistry.transform(manifest, VerifiableCredentialResource.class)
@@ -119,6 +130,9 @@ public class VerifiableCredentialsApiController implements VerifiableCredentials
     @Override
     public void updateCredential(@PathParam("participantContextId") String participantContextId, VerifiableCredentialManifest manifest, @Context SecurityContext securityContext) {
         validator.validate(manifest).orElseThrow(ValidationFailureException::new);
+        if (!participantContextId.equals(manifest.getParticipantContextId())) {
+            throw new InvalidRequestException(PARTICIPANT_CONTEXT_ID_MISMATCH);
+        }
 
         authorizationService.authorize(securityContext, participantContextId, manifest.getId(), VerifiableCredentialResource.class)
                 .compose(u -> typeTransformerRegistry.transform(manifest, VerifiableCredentialResource.class)
@@ -132,15 +146,15 @@ public class VerifiableCredentialsApiController implements VerifiableCredentials
     @RequiredScope("identity-api:credentials:read")
     @Override
     public Collection<VerifiableCredentialResource> queryCredentialsByType(@PathParam("participantContextId") String participantContextId, @Nullable @QueryParam("type") String type, @Context SecurityContext securityContext) {
-        var query = QuerySpec.Builder.newInstance();
+        var query = queryByParticipantContextId(participantContextId);
 
         if (!StringUtils.isNullOrEmpty(type)) {
             query.filter(new Criterion("verifiableCredential.credential.type", "contains", type));
         }
 
-        return credentialStore.query(query.build())
-                .orElseThrow(InvalidRequestException::new)
-                .stream()
+        var credentials = new ArrayList<VerifiableCredentialResource>();
+        forEachPage(query.build(), PAGE_SIZE, q -> credentialStore.query(q).orElseThrow(InvalidRequestException::new), VerifiableCredentialResource::getId, credentials::addAll);
+        return credentials.stream()
                 .filter(vcr -> authorizationService.authorize(securityContext, participantContextId, vcr.getId(), VerifiableCredentialResource.class).succeeded())
                 .toList();
     }
@@ -152,7 +166,7 @@ public class VerifiableCredentialsApiController implements VerifiableCredentials
     public void deleteCredential(@PathParam("participantContextId") String participantContextId, @PathParam("credentialId") String id, @Context SecurityContext securityContext) {
         authorizationService.authorize(securityContext, participantContextId, id, VerifiableCredentialResource.class)
                 .orElseThrow(exceptionMapper(VerifiableCredentialResource.class, id));
-        var res = credentialStore.deleteById(id);
+        var res = credentialStore.deleteById(participantContextId, id);
         if (res.failed()) {
             throw exceptionMapper(VerifiableCredentialResource.class, id).apply(ServiceResult.fromFailure(res).getFailure());
         }
@@ -166,11 +180,14 @@ public class VerifiableCredentialsApiController implements VerifiableCredentials
         authorizationService.authorize(securityContext, participantContextId, participantContextId, IdentityHubParticipantContext.class)
                 .orElseThrow(exceptionMapper(IdentityHubParticipantContext.class, participantContextId));
 
-        var holderPid = ofNullable(credentialRequestDto.holderPid()).orElseGet(() -> UUID.randomUUID().toString());
+        validateCredentialRequest(credentialRequestDto);
+
+        // the holderPid identifies the request across all participant contexts, and at the Issuer, so it is never chosen by the caller
+        var holderPid = UUID.randomUUID().toString();
         var requestParameters = credentialRequestDto.credentials().stream().map(cd -> new RequestedCredential(cd.id(), cd.type(), cd.format())).toList();
 
         return credentialRequestService.initiateRequest(participantContextId, credentialRequestDto.issuerDid(), holderPid, requestParameters)
-                .map(id -> Response.created(URI.create(Versions.UNSTABLE + "/participants/%s/credentials/request/%s".formatted(participantContextId, id))).build())
+                .map(id -> Response.created(URI.create(Versions.STABLE + "/participants/%s/credentials/request/%s".formatted(participantContextId, id))).build())
                 .orElseThrow(exceptionMapper(CredentialRequestDto.class));
     }
 
@@ -186,6 +203,8 @@ public class VerifiableCredentialsApiController implements VerifiableCredentials
                 .orElseThrow(exceptionMapper(IdentityHubParticipantContext.class, participantContextId));
 
         return ofNullable(credentialRequestService.findById(holderPid))
+                // requests of other participant contexts must not be visible here
+                .filter(req -> participantContextId.equals(req.getParticipantContextId()))
                 .map(req -> new HolderCredentialRequestDto(req.getIssuerDid(), req.getHolderPid(), req.getIssuerPid(), req.stateAsString(), req.getIdsAndFormats()))
                 .orElseThrow(() -> new ObjectNotFoundException(HolderCredentialRequest.class, holderPid));
     }
@@ -201,7 +220,34 @@ public class VerifiableCredentialsApiController implements VerifiableCredentials
         authorizationService.authorize(securityContext, participantContextId, participantContextId, IdentityHubParticipantContext.class)
                 .orElseThrow(exceptionMapper(IdentityHubParticipantContext.class, participantContextId));
 
-        discriminatorMappings.forEach(discriminatorMappingRegistry::addMapping);
+        // mappings only ever apply to the participant context that defined them
+        discriminatorMappings.forEach((alias, discriminator) -> discriminatorMappingRegistry.addMapping(participantContextId, alias, discriminator));
+    }
+
+    /**
+     * Asserts that a credential request carries everything needed to send a DCP credential request to the Issuer.
+     */
+    private void validateCredentialRequest(@Nullable CredentialRequestDto credentialRequestDto) {
+        if (credentialRequestDto == null) {
+            throw new InvalidRequestException("Request body is missing");
+        }
+        if (StringUtils.isNullOrBlank(credentialRequestDto.issuerDid())) {
+            throw new InvalidRequestException("Property 'issuerDid' is required");
+        }
+        if (credentialRequestDto.holderPid() != null) {
+            throw new InvalidRequestException("Property 'holderPid' must not be set, it is assigned by IdentityHub");
+        }
+        if (credentialRequestDto.credentials() == null || credentialRequestDto.credentials().isEmpty()) {
+            throw new InvalidRequestException("Property 'credentials' must contain at least one entry");
+        }
+        credentialRequestDto.credentials().forEach(credential -> {
+            if (credential == null || StringUtils.isNullOrBlank(credential.id())) {
+                throw new InvalidRequestException("Every entry of 'credentials' must contain a non-empty 'id'");
+            }
+            if (StringUtils.isNullOrBlank(credential.format())) {
+                throw new InvalidRequestException("Every entry of 'credentials' must contain a non-empty 'format'");
+            }
+        });
     }
 
 }

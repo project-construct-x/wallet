@@ -29,8 +29,15 @@ import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import static org.eclipse.edc.identityhub.store.sql.credentials.SqlCredentialStoreExtension.NAME;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.FEATURE_KEY;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.POSTGRES;
 
-@Extension(value = NAME)
+/**
+ * Provides the SQL-backed {@link CredentialStore} and registers its schema with the {@link SqlSchemaBootstrapper}. Falls
+ * back to the {@link PostgresDialectStatements} if no {@link CredentialStoreStatements} are provided. Bound to
+ * {@code edc.feature.persistence=postgres}.
+ */
+@Extension(value = NAME, featureKey = FEATURE_KEY, featureValue = POSTGRES)
 public class SqlCredentialStoreExtension implements ServiceExtension {
     public static final String NAME = "CredentialResource SQL Store Extension";
 
@@ -58,7 +65,7 @@ public class SqlCredentialStoreExtension implements ServiceExtension {
 
     @Provider
     public CredentialStore createSqlStore(ServiceExtensionContext context) {
-        return new SqlCredentialStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager.getMapper(),
+        return new SqlCredentialStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager::getMapper,
                 queryExecutor, getStatementImpl());
     }
 

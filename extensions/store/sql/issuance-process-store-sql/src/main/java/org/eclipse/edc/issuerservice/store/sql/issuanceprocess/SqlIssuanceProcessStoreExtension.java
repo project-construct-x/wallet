@@ -14,8 +14,10 @@
 
 package org.eclipse.edc.issuerservice.store.sql.issuanceprocess;
 
+import org.eclipse.edc.identityhub.statemachine.IdentityHubStateMachineConfiguration;
 import org.eclipse.edc.issuerservice.spi.issuance.process.store.IssuanceProcessStore;
 import org.eclipse.edc.issuerservice.store.sql.issuanceprocess.schema.postgres.PostgresDialectStatements;
+import org.eclipse.edc.runtime.metamodel.annotation.Configuration;
 import org.eclipse.edc.runtime.metamodel.annotation.Extension;
 import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Provider;
@@ -25,15 +27,22 @@ import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.sql.QueryExecutor;
 import org.eclipse.edc.sql.bootstrapper.SqlSchemaBootstrapper;
-import org.eclipse.edc.sql.lease.spi.SqlLeaseContextBuilderProvider;
 import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import java.time.Clock;
 
 import static org.eclipse.edc.issuerservice.store.sql.issuanceprocess.SqlIssuanceProcessStoreExtension.NAME;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.FEATURE_KEY;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.POSTGRES;
 
-@Extension(value = NAME)
+/**
+ * Provides the SQL-backed {@link IssuanceProcessStore} and registers its schema with the {@link SqlSchemaBootstrapper}.
+ * Falls back to the {@link PostgresDialectStatements} if no {@link IssuanceProcessStoreStatements} are provided. The
+ * store leases processes in the name of the runtime ID, for the duration set by
+ * {@code edc.issuer.issuance.state-machine.lease-duration-millis}. Bound to {@code edc.feature.persistence=postgres}.
+ */
+@Extension(value = NAME, featureKey = FEATURE_KEY, featureValue = POSTGRES)
 public class SqlIssuanceProcessStoreExtension implements ServiceExtension {
     public static final String NAME = "Issuance Process SQL Store Extension";
 
@@ -53,8 +62,9 @@ public class SqlIssuanceProcessStoreExtension implements ServiceExtension {
     @Inject
     private SqlSchemaBootstrapper sqlSchemaBootstrapper;
 
-    @Inject
-    private SqlLeaseContextBuilderProvider contextBuilderProvider;
+    // the state machine of the issuance processes leases them for as long as it may take to process a batch of them
+    @Configuration(context = "edc.issuer.issuance")
+    private IdentityHubStateMachineConfiguration stateMachineConfiguration;
 
     @Inject
     private Clock clock;
@@ -67,12 +77,12 @@ public class SqlIssuanceProcessStoreExtension implements ServiceExtension {
 
     @Provider
     public IssuanceProcessStore createSqlStore(ServiceExtensionContext context) {
-        return new SqlIssuanceProcessStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager.getMapper(),
-                queryExecutor, getStatementImpl(), contextBuilderProvider.createContextBuilder(getStatementImpl().getIssuanceProcessTable()));
+        return new SqlIssuanceProcessStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager::getMapper,
+                queryExecutor, getStatementImpl(), context.getRuntimeId(), clock, stateMachineConfiguration.leaseDuration());
     }
 
     private IssuanceProcessStoreStatements getStatementImpl() {
-        return statements != null ? statements : new PostgresDialectStatements(contextBuilderProvider.getStatements(), clock);
+        return statements != null ? statements : new PostgresDialectStatements(clock);
     }
 
 }

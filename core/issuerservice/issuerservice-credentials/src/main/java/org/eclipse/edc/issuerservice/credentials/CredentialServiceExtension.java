@@ -9,6 +9,7 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - status list managers per status list type
  *
  */
 
@@ -22,12 +23,14 @@ import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipant
 import org.eclipse.edc.identityhub.spi.verifiablecredentials.store.CredentialStore;
 import org.eclipse.edc.issuerservice.credentials.offers.IssuerCredentialOfferServiceImpl;
 import org.eclipse.edc.issuerservice.credentials.statuslist.bitstring.BitstringStatusListFactory;
+import org.eclipse.edc.issuerservice.credentials.statuslist.bitstring.StatusListType;
 import org.eclipse.edc.issuerservice.spi.credentials.CredentialStatusService;
 import org.eclipse.edc.issuerservice.spi.credentials.IssuerCredentialOfferService;
+import org.eclipse.edc.issuerservice.spi.credentials.statuslist.StatusListCredentialPublisher;
 import org.eclipse.edc.issuerservice.spi.credentials.statuslist.StatusListInfoFactoryRegistry;
-import org.eclipse.edc.issuerservice.spi.credentials.statuslist.StatusListManager;
+import org.eclipse.edc.issuerservice.spi.credentials.statuslist.StatusListManagerRegistry;
 import org.eclipse.edc.issuerservice.spi.holder.store.HolderStore;
-import org.eclipse.edc.issuerservice.spi.issuance.generator.CredentialGeneratorRegistry;
+import org.eclipse.edc.jsonld.spi.JsonLd;
 import org.eclipse.edc.runtime.metamodel.annotation.Extension;
 import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Provider;
@@ -36,10 +39,15 @@ import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 import org.eclipse.edc.transform.spi.TypeTransformerRegistry;
 
+import java.time.Clock;
+
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.DcpConstants.DCP_SCOPE_V_1_0;
 import static org.eclipse.edc.issuerservice.credentials.CredentialServiceExtension.NAME;
-import static org.eclipse.edc.issuerservice.credentials.statuslist.bitstring.BitstringConstants.BITSTRING_STATUS_LIST_ENTRY;
 
+/**
+ * Provides the {@link CredentialStatusService} and the {@link IssuerCredentialOfferService}, and registers a
+ * {@link BitstringStatusListFactory} for the entry type of every {@link StatusListType}.
+ */
 @Extension(value = NAME)
 public class CredentialServiceExtension implements ServiceExtension {
 
@@ -60,15 +68,19 @@ public class CredentialServiceExtension implements ServiceExtension {
     @Inject
     private EdcHttpClient httpClient;
     @Inject
-    private CredentialGeneratorRegistry registry;
-    @Inject
     private TypeTransformerRegistry transformerRegistry;
     @Inject
     private DcpIssuerMetadataService issuerMetadataService;
     @Inject
     private StatusListInfoFactoryRegistry statusListInfoFactoryRegistry;
     @Inject
-    private StatusListManager statusListManager;
+    private StatusListManagerRegistry statusListManagerRegistry;
+    @Inject
+    private StatusListCredentialPublisher statusListCredentialPublisher;
+    @Inject
+    private JsonLd jsonLd;
+    @Inject
+    private Clock clock;
 
     @Override
     public String name() {
@@ -77,16 +89,19 @@ public class CredentialServiceExtension implements ServiceExtension {
 
     @Provider
     public CredentialStatusService getStatusListService(ServiceExtensionContext context) {
-        statusListInfoFactoryRegistry.register(BITSTRING_STATUS_LIST_ENTRY, new BitstringStatusListFactory(store));
+        for (var type : StatusListType.values()) {
+            statusListInfoFactoryRegistry.register(type.entryType(), new BitstringStatusListFactory(store, type));
+        }
 
-        return new CredentialStatusServiceImpl(store, transactionContext, context.getMonitor(), statusListInfoFactoryRegistry, statusListManager, registry);
+        return new CredentialStatusServiceImpl(store, transactionContext, context.getMonitor(), statusListInfoFactoryRegistry, statusListManagerRegistry,
+                statusListCredentialPublisher);
     }
 
     @Provider
     public IssuerCredentialOfferService credentialOfferService(ServiceExtensionContext context) {
         return new IssuerCredentialOfferServiceImpl(transactionContext, holderStore, credentialServiceUrlResolver, sts, participantContextService, httpClient, context.getMonitor(),
                 transformerRegistry.forContext(DCP_SCOPE_V_1_0),
-                issuerMetadataService);
+                issuerMetadataService, jsonLd, clock);
     }
 
 }

@@ -14,12 +14,18 @@
 
 package org.eclipse.edc.identityhub.tests;
 
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.jwk.Curve;
+import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import io.restassured.http.Header;
 import org.eclipse.edc.api.authentication.OauthServerEndToEndExtension;
 import org.eclipse.edc.iam.decentralizedclaims.sts.spi.store.StsAccountStore;
+import org.eclipse.edc.iam.did.spi.document.VerificationMethod;
 import org.eclipse.edc.identityhub.spi.did.events.DidDocumentPublished;
 import org.eclipse.edc.identityhub.spi.did.model.DidState;
 import org.eclipse.edc.identityhub.spi.did.store.DidResourceStore;
+import org.eclipse.edc.identityhub.spi.keypair.KeyPairFeature;
+import org.eclipse.edc.identityhub.spi.keypair.KeyPairService;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairActivated;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairAdded;
 import org.eclipse.edc.identityhub.spi.keypair.events.KeyPairRevoked;
@@ -29,6 +35,7 @@ import org.eclipse.edc.identityhub.spi.keypair.model.KeyPairState;
 import org.eclipse.edc.identityhub.spi.keypair.store.KeyPairResourceStore;
 import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipantContextService;
 import org.eclipse.edc.identityhub.tests.fixtures.DefaultRuntimes;
+import org.eclipse.edc.identityhub.tests.fixtures.SharedPostgresqlEndToEndExtension;
 import org.eclipse.edc.identityhub.tests.fixtures.credentialservice.IdentityHub;
 import org.eclipse.edc.junit.annotations.EndToEndTest;
 import org.eclipse.edc.junit.annotations.PostgresqlIntegrationTest;
@@ -57,7 +64,7 @@ import org.testcontainers.vault.VaultContainer;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Map;
-import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.restassured.http.ContentType.JSON;
 import static java.util.stream.IntStream.range;
@@ -80,6 +87,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 public class KeyPairResourceApiEndToEndTest {
 
     private static final String PARTICIPANT_CONTEXT_ID = "user1";
+    private static final String PARTICIPANT_DID = "did:web:" + PARTICIPANT_CONTEXT_ID;
 
     abstract static class Tests {
 
@@ -87,15 +95,15 @@ public class KeyPairResourceApiEndToEndTest {
         void tearDown(IdentityHubParticipantContextService pcService, DidResourceStore didResourceStore, KeyPairResourceStore keyPairResourceStore, StsAccountStore accountStore) {
             // purge all users, dids, keypairs
 
-            pcService.query(QuerySpec.max()).getContent()
+            pcService.query(QuerySpec.none()).getContent()
                     .forEach(pc -> pcService.deleteParticipantContext(pc.getParticipantContextId()).orElseThrow(f -> new RuntimeException(f.getFailureDetail())));
 
-            didResourceStore.query(QuerySpec.max()).forEach(dr -> didResourceStore.deleteById(dr.getDid()).orElseThrow(f -> new RuntimeException(f.getFailureDetail())));
+            didResourceStore.query(QuerySpec.none()).forEach(dr -> didResourceStore.deleteById(dr.getDid()).orElseThrow(f -> new RuntimeException(f.getFailureDetail())));
 
-            keyPairResourceStore.query(QuerySpec.max()).getContent()
+            keyPairResourceStore.query(QuerySpec.none()).getContent()
                     .forEach(kpr -> keyPairResourceStore.deleteById(kpr.getId()).orElseThrow(f -> new RuntimeException(f.getFailureDetail())));
 
-            accountStore.findAll(QuerySpec.max())
+            accountStore.findAll(QuerySpec.none())
                     .forEach(sts -> accountStore.deleteById(sts.getId()).orElseThrow(f -> new RuntimeException(f.getFailureDetail())));
         }
 
@@ -113,7 +121,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(authHeader)
-                    .get("/v1beta/participants/%s/keypairs/%s".formatted(PARTICIPANT_CONTEXT_ID, key))
+                    .get("/v1/participants/%s/keypairs/%s".formatted(PARTICIPANT_CONTEXT_ID, key))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403)
@@ -131,7 +139,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .allSatisfy(t -> identityHub.getIdentityEndpoint().baseRequest()
                             .contentType(JSON)
                             .header(t)
-                            .get("/v1beta/participants/%s/keypairs/%s".formatted(PARTICIPANT_CONTEXT_ID, key))
+                            .get("/v1/participants/%s/keypairs/%s".formatted(PARTICIPANT_CONTEXT_ID, key))
                             .then()
                             .log().ifValidationFails()
                             .statusCode(200)
@@ -152,7 +160,7 @@ public class KeyPairResourceApiEndToEndTest {
             var res = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(user2Auth)
-                    .get("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                    .get("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -172,7 +180,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .allSatisfy(authHeader -> identityHub.getIdentityEndpoint().baseRequest()
                             .contentType(JSON)
                             .header(authHeader)
-                            .get("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                            .get("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                             .then()
                             .log().ifValidationFails()
                             .statusCode(200)
@@ -191,13 +199,12 @@ public class KeyPairResourceApiEndToEndTest {
             assertThat(Arrays.asList(token, superUserKey))
                     .allSatisfy(authHeader -> {
                         var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
-                                .keyId(UUID.randomUUID().toString())
                                 .build();
                         identityHub.getIdentityEndpoint().baseRequest()
                                 .contentType(JSON)
                                 .header(authHeader)
                                 .body(keyDesc)
-                                .put("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                                .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                                 .then()
                                 .log().ifValidationFails()
                                 .statusCode(204)
@@ -216,6 +223,33 @@ public class KeyPairResourceApiEndToEndTest {
         }
 
         @Test
+        void addKeyPair_withPrivateJwk_shouldFail(IdentityHub identityHub, EventRouter router) throws JOSEException {
+            var token = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+            // registered once the participant context and its initial key pair exist
+            var subscriber = mock(EventSubscriber.class);
+            router.registerSync(KeyPairAdded.class, subscriber);
+
+            // a full key pair, pasted by mistake, must not end up in the DID document
+            var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
+                    .keyGeneratorParams(null)
+                    .publicKeyJwk(new ECKeyGenerator(Curve.P_256).generate().toJSONObject())
+                    .build();
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(token)
+                    .body(keyDesc)
+                    .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400)
+                    .body(containsString("must not contain private key material"));
+
+            assertThat(identityHub.getKeyPairsForParticipant(PARTICIPANT_CONTEXT_ID))
+                    .noneMatch(kpr -> kpr.getKeyId().equals(keyDesc.getKeyId()));
+            verifyNoInteractions(subscriber);
+        }
+
+        @Test
         void addKeyPair_notAuthorized(IdentityHub identityHub, EventRouter router) {
             var subscriber = mock(EventSubscriber.class);
             router.registerSync(KeyPairAdded.class, subscriber);
@@ -230,7 +264,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .contentType(JSON)
                     .header(header)
                     .body(keyDesc)
-                    .put("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                    .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403)
@@ -244,6 +278,46 @@ public class KeyPairResourceApiEndToEndTest {
             }));
         }
 
+        @ParameterizedTest(name = "key ID: {0}")
+        @ValueSource(strings = {"new-key-id", "did:web:user2#new-key-id", "did:web:user1", "did:web:user1#"})
+        void addKeyPair_whenKeyIdNotDidUrlOfParticipant_expect400(String keyId, IdentityHub identityHub, Vault vault) {
+            var auth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+
+            var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID).keyId(keyId).build();
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(auth)
+                    .body(keyDesc)
+                    .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400)
+                    .body(containsString("must be a DID URL of the participant's DID"));
+
+            assertThat(identityHub.getKeyPairsForParticipant(PARTICIPANT_CONTEXT_ID)).noneMatch(kp -> kp.getKeyId().equals(keyId));
+            assertThat(vault.resolveSecret(PARTICIPANT_CONTEXT_ID, keyDesc.getPrivateKeyAlias())).isNull();
+        }
+
+        @ParameterizedTest(name = "{0}")
+        @ValueSource(strings = {"rotate", "revoke"})
+        void replaceKeyPair_whenSuccessorKeyIdNotDidUrlOfParticipant_expect400(String operation, IdentityHub identityHub) {
+            var auth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+            var keyPairId = identityHub.createKeyPair(PARTICIPANT_CONTEXT_ID).getResourceId();
+
+            var successor = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID).keyId("successor-key").build();
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(auth)
+                    .body(successor)
+                    .post("/v1/participants/%s/keypairs/%s/%s".formatted(PARTICIPANT_CONTEXT_ID, keyPairId, operation))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400)
+                    .body(containsString("must be a DID URL of the participant's DID"));
+
+            assertThat(identityHub.getKeyPairsForParticipant(PARTICIPANT_CONTEXT_ID)).noneMatch(kp -> kp.getKeyId().equals("successor-key"));
+        }
+
         @Test
         void addKeyPair_participantNotFound(IdentityHub identityHub, EventRouter router) {
             var superUserAuth = authorizeUser(SUPER_USER, identityHub);
@@ -251,12 +325,12 @@ public class KeyPairResourceApiEndToEndTest {
             router.registerSync(KeyPairAdded.class, subscriber);
 
 
-            var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID).keyId("new-key-id").build();
+            var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID).keyId(PARTICIPANT_DID + "#new-key-id").build();
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserAuth)
                     .body(keyDesc)
-                    .put("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                    .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(404)
@@ -279,18 +353,18 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .header(superUserAuth)
                     .contentType(JSON)
-                    .post("/v1beta/participants/%s/state?isActive=false".formatted(PARTICIPANT_CONTEXT_ID))
+                    .post("/v1/participants/%s/state?isActive=false".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204);
 
 
-            var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID).keyId("new-key-id").build();
+            var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID).keyId(PARTICIPANT_DID + "#new-key-id").build();
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserAuth)
                     .body(keyDesc)
-                    .put("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                    .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(400)
@@ -310,14 +384,13 @@ public class KeyPairResourceApiEndToEndTest {
             var auth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
 
             var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
-                    .keyId(UUID.randomUUID().toString())
                     .active(false)
                     .build();
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(auth)
                     .body(keyDesc)
-                    .put("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                    .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -347,7 +420,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .contentType(JSON)
                     .header(superUserAuth)
                     .body(keyDesc)
-                    .post("/v1beta/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -371,7 +444,7 @@ public class KeyPairResourceApiEndToEndTest {
         }
 
         @ParameterizedTest(name = "New KeyID {0}")
-        @ValueSource(strings = { "did:web:user1#new-key-id", "new-key-id" })
+        @ValueSource(strings = {"did:web:user1#new-key-id"})
         void rotate_withUserToken(String keyId, IdentityHub identityHub, EventRouter router, StsAccountStore accountStore) {
             var subscriber = mock(EventSubscriber.class);
             router.registerSync(KeyPairRotated.class, subscriber);
@@ -391,7 +464,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .contentType(JSON)
                     .header(userAuth)
                     .body(keyDesc)
-                    .post("/v1beta/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -431,7 +504,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(userAuth)
-                    .post("/v1beta/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -469,7 +542,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .contentType(JSON)
                     .header(invalidAuth)
                     .body(keyDesc)
-                    .post("/v1beta/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyId))
+                    .post("/v1/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403)
@@ -495,9 +568,9 @@ public class KeyPairResourceApiEndToEndTest {
             router.registerSync(KeyPairAdded.class, subscriber);
 
             var originalAlias = PARTICIPANT_CONTEXT_ID + "-alias";
-            var originalKeyId = PARTICIPANT_CONTEXT_ID + "-key";
+            var originalKeyId = PARTICIPANT_DID + "#" + PARTICIPANT_CONTEXT_ID + "-key";
             var newPrivateKeyAlias = "new-alias";
-            var newKeyId = "new-keyId";
+            var newKeyId = PARTICIPANT_DID + "#new-keyId";
             var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
                     .active(true)
                     .privateKeyAlias(newPrivateKeyAlias)
@@ -507,7 +580,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .contentType(JSON)
                     .header(userAuth)
                     .body(keyDesc)
-                    .post("/v1beta/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPair.getId()))
+                    .post("/v1/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPair.getId()))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -534,7 +607,7 @@ public class KeyPairResourceApiEndToEndTest {
             router.registerSync(KeyPairAdded.class, subscriber);
             router.registerSync(DidDocumentPublished.class, subscriber);
 
-            var originalKeyId = PARTICIPANT_CONTEXT_ID + "-key";
+            var originalKeyId = PARTICIPANT_DID + "#" + PARTICIPANT_CONTEXT_ID + "-key";
 
             var p = identityHub.buildParticipantManifest(PARTICIPANT_CONTEXT_ID, originalKeyId)
                     .active(false)
@@ -546,7 +619,7 @@ public class KeyPairResourceApiEndToEndTest {
             var keyPair = identityHub.getKeyPairsForParticipant(PARTICIPANT_CONTEXT_ID).stream().findFirst().orElseThrow();
 
             var newPrivateKeyAlias = "new-alias";
-            var newKeyId = "new-keyId";
+            var newKeyId = PARTICIPANT_DID + "#new-keyId";
             var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
                     .active(true)
                     .privateKeyAlias(newPrivateKeyAlias)
@@ -556,7 +629,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .contentType(JSON)
                     .header(userAuth)
                     .body(keyDesc)
-                    .post("/v1beta/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPair.getId()))
+                    .post("/v1/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPair.getId()))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -573,33 +646,39 @@ public class KeyPairResourceApiEndToEndTest {
         }
 
         @ParameterizedTest(name = "New Key-ID: {0}")
-        @ValueSource(strings = { "new-keyId", "did:web:user1#new-keyId" })
+        @ValueSource(strings = {"did:web:user1#new-keyId"})
         void revoke(String newKeyId, IdentityHub identityHub) {
             var superUserAuth = authorizeUser(SUPER_USER, identityHub);
 
             var userAuth = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
-
-            var keyId = identityHub.createKeyPair(PARTICIPANT_CONTEXT_ID).getResourceId();
+            var successors = new AtomicInteger();
 
             assertThat(Arrays.asList(userAuth, superUserAuth))
                     .allSatisfy(header -> {
+                        // each user revokes a key pair of its own, and adds a successor with a key ID of its own: key IDs
+                        // identify verification methods in the DID document, so they cannot be shared
+                        var keyId = identityHub.createKeyPair(PARTICIPANT_CONTEXT_ID).getResourceId();
+                        var successor = successors.incrementAndGet();
                         var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
-                                .privateKeyAlias("new-alias")
-                                .keyId(newKeyId)
+                                .privateKeyAlias("new-alias-" + successor)
+                                .keyId(newKeyId + "-" + successor)
                                 .build();
 
                         identityHub.getIdentityEndpoint().baseRequest()
                                 .contentType(JSON)
                                 .header(header)
                                 .body(keyDesc)
-                                .post("/v1beta/participants/%s/keypairs/%s/revoke".formatted(PARTICIPANT_CONTEXT_ID, keyId))
+                                .post("/v1/participants/%s/keypairs/%s/revoke".formatted(PARTICIPANT_CONTEXT_ID, keyId))
                                 .then()
                                 .log().ifValidationFails()
                                 .statusCode(204)
                                 .body(notNullValue());
 
                         assertThat(identityHub.getDidForParticipant(PARTICIPANT_CONTEXT_ID)).hasSize(1)
-                                .allSatisfy(dd -> assertThat(dd.getVerificationMethod()).noneMatch(vm -> vm.getId().equals(keyId)));
+                                .allSatisfy(dd -> {
+                                    assertThat(dd.getVerificationMethod()).noneMatch(vm -> vm.getId().equals(keyId));
+                                    assertThat(dd.getVerificationMethod()).extracting(VerificationMethod::getId).doesNotHaveDuplicates();
+                                });
 
                     });
         }
@@ -619,7 +698,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(userAuth)
-                    .post("/v1beta/participants/%s/keypairs/%s/revoke".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/revoke".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -651,7 +730,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .contentType(JSON)
                     .header(invalidAuth)
                     .body(keyDesc)
-                    .post("/v1beta/participants/%s/keypairs/%s/revoke".formatted(PARTICIPANT_CONTEXT_ID, keyId))
+                    .post("/v1/participants/%s/keypairs/%s/revoke".formatted(PARTICIPANT_CONTEXT_ID, keyId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403)
@@ -669,7 +748,7 @@ public class KeyPairResourceApiEndToEndTest {
             var found = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserAuth)
-                    .get("/v1beta/keypairs")
+                    .get("/v1/keypairs")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -688,7 +767,7 @@ public class KeyPairResourceApiEndToEndTest {
             var found = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserAuth)
-                    .get("/v1beta/keypairs?offset=2&limit=4")
+                    .get("/v1/keypairs?offset=2&limit=4")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -707,7 +786,7 @@ public class KeyPairResourceApiEndToEndTest {
             var found = identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserAuth)
-                    .get("/v1beta/keypairs")
+                    .get("/v1/keypairs")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(200)
@@ -725,7 +804,7 @@ public class KeyPairResourceApiEndToEndTest {
                     });
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
-                    .get("/v1beta/keypairs")
+                    .get("/v1/keypairs")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(401);
@@ -738,7 +817,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(userAuth)
-                    .get("/v1beta/keypairs")
+                    .get("/v1/keypairs")
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403);
@@ -758,7 +837,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(superUserAuth)
-                    .post("/v1beta/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -790,7 +869,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(userAuth)
-                    .post("/v1beta/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -813,7 +892,7 @@ public class KeyPairResourceApiEndToEndTest {
             var subscriber = mock(EventSubscriber.class);
             router.registerSync(KeyPairActivated.class, subscriber);
 
-            var p = identityHub.buildParticipantManifest(PARTICIPANT_CONTEXT_ID, PARTICIPANT_CONTEXT_ID + "key")
+            var p = identityHub.buildParticipantManifest(PARTICIPANT_CONTEXT_ID, PARTICIPANT_DID + "#" + PARTICIPANT_CONTEXT_ID + "-key")
                     .active(false)
                     .did("did:web:" + PARTICIPANT_CONTEXT_ID)
                     .build();
@@ -827,7 +906,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(header)
-                    .post("/v1beta/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -864,7 +943,7 @@ public class KeyPairResourceApiEndToEndTest {
                         identityHub.getIdentityEndpoint().baseRequest()
                                 .contentType(JSON)
                                 .header(auth)
-                                .post("/v1beta/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                                .post("/v1/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                                 .then()
                                 .log().ifError()
                                 .statusCode(404)
@@ -888,7 +967,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(attackerToken)
-                    .post("/v1beta/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyId))
+                    .post("/v1/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(403)
@@ -909,7 +988,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(token)
-                    .post("/v1beta/participants/%s/keypairs/%s/revoke".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/revoke".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -919,7 +998,7 @@ public class KeyPairResourceApiEndToEndTest {
             identityHub.getIdentityEndpoint().baseRequest()
                     .contentType(JSON)
                     .header(token)
-                    .post("/v1beta/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
+                    .post("/v1/participants/%s/keypairs/%s/activate".formatted(PARTICIPANT_CONTEXT_ID, keyPairId))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(400)
@@ -953,18 +1032,16 @@ public class KeyPairResourceApiEndToEndTest {
     @Nested
     @PostgresqlIntegrationTest
     class Postgres extends Tests {
+        static final String DB_NAME = "runtime";
 
         @Order(0)
         @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
-        private static final String DB_NAME = "runtime";
-
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(DB_NAME);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension IDENTITY_HUB_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -1001,7 +1078,13 @@ public class KeyPairResourceApiEndToEndTest {
                 .configurationProvider(() -> {
                     var config = DefaultRuntimes.IdentityHub.config();
                     var vaultUrl = String.format("http://localhost:%d", VAULT.getMappedPort(8200));
-                    var additionalConfig = Map.of("edc.vault.hashicorp.url", vaultUrl, "edc.vault.hashicorp.token", VAULT_TOKEN);
+                    // the transit extensions are only loaded if their feature is selected. They need the HashiCorp Vault
+                    // extensions, which are bound to a feature of their own
+                    var additionalConfig = Map.of(
+                            KeyPairFeature.FEATURE_KEY, KeyPairFeature.TRANSIT,
+                            "edc.feature.vault", "hashicorp",
+                            "edc.vault.hashicorp.url", vaultUrl,
+                            "edc.vault.hashicorp.token", VAULT_TOKEN);
 
                     return config.merge(ConfigFactory.fromMap(additionalConfig));
                 })
@@ -1011,6 +1094,11 @@ public class KeyPairResourceApiEndToEndTest {
         @BeforeAll
         static void prepare() throws IOException, InterruptedException {
             VAULT.execInContainer("vault", "secrets", "enable", "transit");
+        }
+
+        @Test
+        void shouldUseTransitKeyPairService(KeyPairService keyPairService) {
+            assertThat(keyPairService.getClass().getSimpleName()).isEqualTo("TransitKeyPairService");
         }
 
         // we need to override this test and drop the validation of the secret being in the vault, because the Transit-based
@@ -1026,9 +1114,9 @@ public class KeyPairResourceApiEndToEndTest {
             router.registerSync(KeyPairAdded.class, subscriber);
 
             var originalAlias = PARTICIPANT_CONTEXT_ID + "-alias";
-            var originalKeyId = PARTICIPANT_CONTEXT_ID + "-key";
+            var originalKeyId = PARTICIPANT_DID + "#" + PARTICIPANT_CONTEXT_ID + "-key";
             var newPrivateKeyAlias = "new-alias";
-            var newKeyId = "new-keyId";
+            var newKeyId = PARTICIPANT_DID + "#new-keyId";
             var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
                     .active(true)
                     .privateKeyAlias(newPrivateKeyAlias)
@@ -1038,7 +1126,7 @@ public class KeyPairResourceApiEndToEndTest {
                     .contentType(JSON)
                     .header(userAuth)
                     .body(keyDesc)
-                    .post("/v1beta/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPair.getId()))
+                    .post("/v1/participants/%s/keypairs/%s/rotate".formatted(PARTICIPANT_CONTEXT_ID, keyPair.getId()))
                     .then()
                     .log().ifValidationFails()
                     .statusCode(204)
@@ -1061,7 +1149,7 @@ public class KeyPairResourceApiEndToEndTest {
         }
 
         @ParameterizedTest(name = "with algorithm {0}")
-        @ValueSource(strings = { "ed25519", "rsa-2048", "rsa-3072", "rsa-4096", "ecdsa-p256", "ecdsa-p384", "ecdsa-p521" })
+        @ValueSource(strings = {"ed25519", "rsa-2048", "rsa-3072", "rsa-4096", "ecdsa-p256", "ecdsa-p384", "ecdsa-p521"})
         void addKeyPair_withSupportedType(String keyType, IdentityHub identityHub, EventRouter router) {
             var subscriber = mock(EventSubscriber.class);
             router.registerSync(KeyPairAdded.class, subscriber);
@@ -1072,14 +1160,13 @@ public class KeyPairResourceApiEndToEndTest {
             assertThat(Arrays.asList(token, superUserKey))
                     .allSatisfy(authHeader -> {
                         var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
-                                .keyId(UUID.randomUUID().toString())
                                 .keyGeneratorParams(Map.of("type", keyType))
                                 .build();
                         identityHub.getIdentityEndpoint().baseRequest()
                                 .contentType(JSON)
                                 .header(authHeader)
                                 .body(keyDesc)
-                                .put("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                                .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                                 .then()
                                 .log().ifValidationFails()
                                 .statusCode(204)
@@ -1097,8 +1184,34 @@ public class KeyPairResourceApiEndToEndTest {
                     });
         }
 
+        @Test
+        void addKeyPair_withAliasContainingSeparator_shouldFail(IdentityHub identityHub, EventRouter router) {
+            var token = authorizeUser(PARTICIPANT_CONTEXT_ID, identityHub);
+            // registered once the participant context and its initial key pair exist
+            var subscriber = mock(EventSubscriber.class);
+            router.registerSync(KeyPairAdded.class, subscriber);
+
+            // the alias is the last segment of the Transit key name
+            var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
+                    .privateKeyAlias("signing_1")
+                    .build();
+            identityHub.getIdentityEndpoint().baseRequest()
+                    .contentType(JSON)
+                    .header(token)
+                    .body(keyDesc)
+                    .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                    .then()
+                    .log().ifValidationFails()
+                    .statusCode(400)
+                    .body(containsString("must not contain '_'"));
+
+            assertThat(identityHub.getKeyPairsForParticipant(PARTICIPANT_CONTEXT_ID))
+                    .noneMatch(kpr -> kpr.getKeyId().equals(keyDesc.getKeyId()));
+            verifyNoInteractions(subscriber);
+        }
+
         @ParameterizedTest(name = "with algorithm {0}")
-        @ValueSource(strings = { "aes128-gcm96", "aes256-gcm96", "chacha20-poly1305", "hmac" })
+        @ValueSource(strings = {"aes128-gcm96", "aes256-gcm96", "chacha20-poly1305", "hmac"})
         void addKeyPair_withUnsupportedType(String keyType, IdentityHub identityHub, EventRouter router) {
             var subscriber = mock(EventSubscriber.class);
             router.registerSync(KeyPairAdded.class, subscriber);
@@ -1109,14 +1222,13 @@ public class KeyPairResourceApiEndToEndTest {
             assertThat(Arrays.asList(token, superUserKey))
                     .allSatisfy(authHeader -> {
                         var keyDesc = identityHub.createKeyDescriptor(PARTICIPANT_CONTEXT_ID)
-                                .keyId(UUID.randomUUID().toString())
                                 .keyGeneratorParams(Map.of("type", keyType))
                                 .build();
                         identityHub.getIdentityEndpoint().baseRequest()
                                 .contentType(JSON)
                                 .header(authHeader)
                                 .body(keyDesc)
-                                .put("/v1beta/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
+                                .put("/v1/participants/%s/keypairs".formatted(PARTICIPANT_CONTEXT_ID))
                                 .then()
                                 .log().ifValidationFails()
                                 .statusCode(400)
@@ -1138,14 +1250,12 @@ public class KeyPairResourceApiEndToEndTest {
     @Nested
     @EndToEndTest
     class InMemoryOauth2 extends Tests {
-
-        private static final String ISSUER = "issuer";
+        static final String ISSUER = "issuer";
         @Order(0)
         @RegisterExtension
         static final OauthServerEndToEndExtension OAUTH_2_EXTENSION = OauthServerEndToEndExtension.Builder.newInstance()
                 .issuer(ISSUER)
                 .build();
-
         @Order(1)
         @RegisterExtension
         static final RuntimeExtension IDENTITY_HUB_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()
@@ -1157,6 +1267,7 @@ public class KeyPairResourceApiEndToEndTest {
                 .paramProvider(IdentityHub.class, IdentityHub::forContext)
                 .build();
 
+
         @Override
         protected Header authorizeUser(String participantContextId, IdentityHub identityHub) {
             return authorizeOauth2(participantContextId, identityHub, OAUTH_2_EXTENSION.getAuthServer());
@@ -1167,23 +1278,23 @@ public class KeyPairResourceApiEndToEndTest {
     @EndToEndTest
     class PostgresOauth2 extends Tests {
 
-        @Order(0)
-        @RegisterExtension
-        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new PostgresqlEndToEndExtension();
+        static final String ISSUER = "issuer";
+        static final String DB_NAME = "runtime";
 
-        private static final String ISSUER = "issuer";
         @Order(0)
         @RegisterExtension
         static final OauthServerEndToEndExtension OAUTH_2_EXTENSION = OauthServerEndToEndExtension.Builder.newInstance()
                 .issuer(ISSUER)
                 .build();
-        private static final String DB_NAME = "runtime";
+
+        @Order(0)
+        @RegisterExtension
+        static final PostgresqlEndToEndExtension POSTGRESQL_EXTENSION = new SharedPostgresqlEndToEndExtension();
         @Order(1)
         @RegisterExtension
         static final BeforeAllCallback POSTGRES_CONTAINER_STARTER = context -> {
             POSTGRESQL_EXTENSION.createDatabase(DB_NAME);
         };
-
         @Order(2)
         @RegisterExtension
         static final RuntimeExtension IDENTITY_HUB_EXTENSION = ComponentRuntimeExtension.Builder.newInstance()

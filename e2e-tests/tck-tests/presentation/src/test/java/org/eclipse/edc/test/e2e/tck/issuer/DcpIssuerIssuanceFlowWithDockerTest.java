@@ -16,7 +16,6 @@ package org.eclipse.edc.test.e2e.tck.issuer;
 
 import com.nimbusds.jose.jwk.ECKey;
 import org.eclipse.edc.iam.did.spi.document.Service;
-import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat;
 import org.eclipse.edc.identityhub.spi.participantcontext.IdentityHubParticipantContextService;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.CreateParticipantContextResponse;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyDescriptor;
@@ -43,6 +42,7 @@ import org.eclipse.edc.spi.monitor.ConsoleMonitor;
 import org.eclipse.edc.spi.query.Criterion;
 import org.eclipse.edc.spi.query.QuerySpec;
 import org.eclipse.edc.spi.security.Vault;
+import org.eclipse.edc.spi.system.configuration.ConfigFactory;
 import org.eclipse.edc.store.InMemoryStatefulEntityStore;
 import org.eclipse.edc.test.e2e.tck.TckTest;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,7 +56,6 @@ import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -89,6 +88,9 @@ public class DcpIssuerIssuanceFlowWithDockerTest {
             .modules(DefaultRuntimes.Issuer.MODULES)
             .endpoints(ENDPOINTS)
             .configurationProvider(DefaultRuntimes.Issuer::config)
+            // keep the default 1 s iteration wait: the TCK's duplicate holderPid test only passes while the issuance that the
+            // IssuanceReceived hook below triggers again has not delivered its credential yet
+            .configurationProvider(() -> ConfigFactory.fromMap(Map.of("edc.issuer.issuance.state-machine.iteration-wait-millis", "1000")))
             .paramProvider(IssuerService.class, IssuerService::forContext)
             .modules(DefaultRuntimes.Issuer.MODULES)
             .modules(":e2e-tests:tck-tests:test-attestations")
@@ -118,7 +120,7 @@ public class DcpIssuerIssuanceFlowWithDockerTest {
         var holderDid = "did:web:0.0.0.0%%3A%s:holder".formatted(CALLBACK_PORT);
 
         var baseCallbackAddress = "http://0.0.0.0:%s".formatted(CALLBACK_PORT);
-        var baseIssuerServiceUrl = "http://host.docker.internal:%s%s/v1beta/participants/%s".formatted(issuancePort, issuancePath, TEST_PARTICIPANT_CONTEXT_ID);
+        var baseIssuerServiceUrl = "http://host.docker.internal:%s%s/v1/participants/%s".formatted(issuancePort, issuancePath, TEST_PARTICIPANT_CONTEXT_ID);
         var baseCallbackUri = URI.create(baseCallbackAddress);
 
         // prepare the issuer service:
@@ -141,20 +143,20 @@ public class DcpIssuerIssuanceFlowWithDockerTest {
             });
         }
 
-        try (var tckContainer = new GenericContainer<>("eclipsedataspacetck/dcp-tck-runtime:1.0.0")
+        try (var tckContainer = new GenericContainer<>("eclipsedataspacetck/dcp-tck-runtime:1.2.2")
                 .withExtraHost("host.docker.internal", "host-gateway")
                 .withExposedPorts(CALLBACK_PORT)
-                .withEnv(Map.of(
-                        "dataspacetck.callback.address", baseCallbackAddress,
-                        "dataspacetck.host", baseCallbackUri.getHost(),
-                        "dataspacetck.port", String.valueOf(baseCallbackUri.getPort()),
-                        "dataspacetck.launcher", "org.eclipse.dataspacetck.dcp.system.DcpSystemLauncher",
-                        "dataspacetck.did.issuer", issuerDid,
-                        "dataspacetck.sts.url", "http://host.docker.internal:%s%s".formatted(stsPort, stsPath),
-                        "dataspacetck.sts.client.id", response.clientId(),
-                        "dataspacetck.sts.client.secret", response.clientSecret(),
-                        "dataspacetck.credentials.correlation.id", ISSUANCE_CORRELATION_ID,
-                        "dataspacetck.test.package", "org.eclipse.dataspacetck.dcp.verification.issuance.issuer"
+                .withEnv(Map.ofEntries(
+                        Map.entry("dataspacetck.callback.address", baseCallbackAddress),
+                        Map.entry("dataspacetck.host", baseCallbackUri.getHost()),
+                        Map.entry("dataspacetck.port", String.valueOf(baseCallbackUri.getPort())),
+                        Map.entry("dataspacetck.launcher", "org.eclipse.dataspacetck.dcp.system.DcpSystemLauncher"),
+                        Map.entry("dataspacetck.did.issuer", issuerDid),
+                        Map.entry("dataspacetck.sts.url", "http://host.docker.internal:%s%s".formatted(stsPort, stsPath)),
+                        Map.entry("dataspacetck.sts.client.id", response.clientId()),
+                        Map.entry("dataspacetck.sts.client.secret", response.clientSecret()),
+                        Map.entry("dataspacetck.credentials.correlation.id", ISSUANCE_CORRELATION_ID),
+                        Map.entry("dataspacetck.test.package", "org.eclipse.dataspacetck.dcp.verification.issuance.issuer")
                 ))
         ) {
             tckContainer.setPortBindings(List.of("%s:%s".formatted(CALLBACK_PORT, CALLBACK_PORT)));
@@ -193,7 +195,7 @@ public class DcpIssuerIssuanceFlowWithDockerTest {
                             .credentialType(type)
                             .id("credential-object-id%d".formatted(count.getAndIncrement()))
                             .attestation("tck-test-attestation")
-                            .formatFrom(CredentialFormat.VC1_0_JWT)
+                            .profile("vc11-sl2021/jwt")
                             .participantContextId(TEST_PARTICIPANT_CONTEXT_ID)
                             .jsonSchemaUrl("https://example.com/schema/%s-schema.json".formatted(type.toLowerCase()))
                             .jsonSchema("{}")
@@ -207,7 +209,7 @@ public class DcpIssuerIssuanceFlowWithDockerTest {
         var holderStore = issuer.getService(HolderStore.class);
         holderStore.create(Holder.Builder.newInstance()
                 .holderId(holderDid)
-                .participantContextId(holderDid)
+                .participantContextId(TEST_PARTICIPANT_CONTEXT_ID)
                 .did(holderDid)
                 .holderName("TCK Holder")
                 .build());
@@ -224,7 +226,7 @@ public class DcpIssuerIssuanceFlowWithDockerTest {
                 .did(issuerDid)
                 .scopes(List.of("identity-api:admin", "issuer-admin-api:admin"))
                 .active(true)
-                .serviceEndpoint(new Service(UUID.randomUUID().toString(), "IssuerService", issuerServiceUrl))
+                .serviceEndpoint(new Service(issuerDid + "#issuer-service", "IssuerService", issuerServiceUrl))
                 .key(KeyDescriptor.Builder.newInstance()
                         .usage(Set.of(CREDENTIAL_SIGNING, TOKEN_SIGNING))
                         .publicKeyJwk(issuerKey.toPublicJWK().toJSONObject())

@@ -88,9 +88,9 @@ public class IssuerService extends AbstractIdentityHub {
                 .orElseThrow(f -> new RuntimeException(f.getFailureDetail()));
     }
 
-    public Service createServiceEndpoint(String participantContextId) {
+    public Service createServiceEndpoint(String participantContextId, String did) {
         var issuerEndpoint = format("%s/%s", issuerApiEndpoint.get().getUrl(), issuanceBasePath(participantContextId));
-        return new Service("issuer-id", "IssuerService", issuerEndpoint);
+        return new Service(did + "#issuer-service", "IssuerService", issuerEndpoint);
     }
 
     public List<IssuanceProcess> getIssuanceProcessesForParticipant(String participantContextId, String holderPid) {
@@ -112,7 +112,7 @@ public class IssuerService extends AbstractIdentityHub {
                                 Map.of("operandLeft", "usage", "operator", "=", "operandRight", "Holder")
                         )
                 ))
-                .post("/v1beta/participants/{participantContextId}/credentials/query", (participantId))
+                .post("/v1/participants/{participantContextId}/credentials/query", (participantId))
                 .then()
                 .log().ifValidationFails()
                 .statusCode(200)
@@ -151,7 +151,7 @@ public class IssuerService extends AbstractIdentityHub {
     }
 
     private @NotNull String issuanceBasePath(String participantContextId) {
-        return "v1beta/participants/%s".formatted((participantContextId));
+        return "v1/participants/%s".formatted((participantContextId));
     }
 
     public static class Builder extends AbstractIdentityHub.Builder<IssuerService, Builder> {

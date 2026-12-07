@@ -14,7 +14,6 @@
 
 package org.eclipse.edc.identityhub.did.store.sql;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.edc.iam.did.spi.document.DidDocument;
 import org.eclipse.edc.identityhub.spi.did.model.DidResource;
 import org.eclipse.edc.identityhub.spi.did.store.DidResourceStore;
@@ -25,11 +24,13 @@ import org.eclipse.edc.sql.QueryExecutor;
 import org.eclipse.edc.sql.store.AbstractSqlStore;
 import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
+import tools.jackson.databind.ObjectMapper;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Collection;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 
 /**
@@ -40,8 +41,8 @@ public class SqlDidResourceStore extends AbstractSqlStore implements DidResource
     private final DidResourceStatements statements;
 
     public SqlDidResourceStore(DataSourceRegistry dataSourceRegistry, String dataSourceName, TransactionContext transactionContext,
-                               ObjectMapper objectMapper, QueryExecutor queryExecutor, DidResourceStatements statements) {
-        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapper, queryExecutor);
+                               Supplier<ObjectMapper> objectMapperSupplier, QueryExecutor queryExecutor, DidResourceStatements statements) {
+        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapperSupplier, queryExecutor);
         this.statements = statements;
     }
 
@@ -56,13 +57,16 @@ public class SqlDidResourceStore extends AbstractSqlStore implements DidResource
                 }
 
                 var stmt = statements.getInsertTemplate();
-                queryExecutor.execute(connection, stmt,
+                var inserted = queryExecutor.execute(connection, stmt,
                         did,
                         resource.getState(),
                         resource.getCreateTimestamp(),
                         resource.getStateTimestamp(),
                         toJson(resource.getDocument()),
                         resource.getParticipantContextId());
+                if (inserted == 0) {
+                    return StoreResult.alreadyExists(alreadyExistsErrorMessage(did));
+                }
                 return StoreResult.success();
             } catch (SQLException e) {
                 throw new EdcPersistenceException(e);
@@ -77,18 +81,14 @@ public class SqlDidResourceStore extends AbstractSqlStore implements DidResource
         Objects.requireNonNull(did);
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findById(did) != null) {
-                    queryExecutor.execute(connection, statements.getUpdateTemplate(),
-                            did,
-                            resource.getState(),
-                            resource.getCreateTimestamp(),
-                            resource.getStateTimestamp(),
-                            toJson(resource.getDocument()),
-                            resource.getParticipantContextId(),
-                            did);
-                    return StoreResult.success();
-                }
-                return StoreResult.notFound(notFoundErrorMessage(did));
+                var updated = queryExecutor.execute(connection, statements.getUpdateTemplate(),
+                        resource.getState(),
+                        resource.getCreateTimestamp(),
+                        resource.getStateTimestamp(),
+                        toJson(resource.getDocument()),
+                        resource.getParticipantContextId(),
+                        did);
+                return updated == 0 ? StoreResult.notFound(notFoundErrorMessage(did)) : StoreResult.success();
             } catch (SQLException e) {
                 throw new EdcPersistenceException(e);
             }
@@ -113,6 +113,18 @@ public class SqlDidResourceStore extends AbstractSqlStore implements DidResource
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
                 var sql = statements.createQuery(query);
+                return queryExecutor.query(connection, true, this::mapResultSet, sql.getQueryAsString(), sql.getParameters()).toList();
+            } catch (Exception exception) {
+                throw new EdcPersistenceException(exception);
+            }
+        });
+    }
+
+    @Override
+    public Collection<DidResource> queryForUpdate(QuerySpec query) {
+        return transactionContext.execute(() -> {
+            try (var connection = getConnection()) {
+                var sql = statements.createQuery(query).forUpdate();
                 return queryExecutor.query(connection, true, this::mapResultSet, sql.getQueryAsString(), sql.getParameters()).toList();
             } catch (Exception exception) {
                 throw new EdcPersistenceException(exception);

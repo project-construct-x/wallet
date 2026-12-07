@@ -23,12 +23,13 @@ dependencies {
     api(project(":spi:holder-credential-request-spi"))
     api(project(":spi:participant-context-spi"))
     api(libs.edc.spi.dcp)
+    implementation(libs.nimbus.jwt)
 
-    testImplementation(libs.edc.lib.json)
+    testImplementation(libs.edc.lib.core)
     testFixturesImplementation(libs.edc.junit)
     testFixturesImplementation(libs.junit.jupiter.api)
     testFixturesImplementation(libs.awaitility)
     testFixturesImplementation(libs.nimbus.jwt)
-    testFixturesImplementation(libs.edc.spi.identity.did)
-    testFixturesImplementation(libs.edc.lib.common.crypto)
+    testFixturesImplementation(libs.edc.spi.core)
+    testFixturesImplementation(libs.edc.lib.core)
 }

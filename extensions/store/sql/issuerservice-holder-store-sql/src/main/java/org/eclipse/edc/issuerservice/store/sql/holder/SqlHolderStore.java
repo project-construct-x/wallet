@@ -14,8 +14,6 @@
 
 package org.eclipse.edc.issuerservice.store.sql.holder;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.edc.issuerservice.spi.holder.model.Holder;
 import org.eclipse.edc.issuerservice.spi.holder.store.HolderStore;
 import org.eclipse.edc.spi.persistence.EdcPersistenceException;
@@ -25,6 +23,8 @@ import org.eclipse.edc.sql.QueryExecutor;
 import org.eclipse.edc.sql.store.AbstractSqlStore;
 import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
+import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.ObjectMapper;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -32,6 +32,7 @@ import java.sql.SQLException;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.spi.result.StoreResult.alreadyExists;
@@ -48,18 +49,18 @@ public class SqlHolderStore extends AbstractSqlStore implements HolderStore {
     public SqlHolderStore(DataSourceRegistry dataSourceRegistry,
                           String dataSourceName,
                           TransactionContext transactionContext,
-                          ObjectMapper objectMapper,
+                          Supplier<ObjectMapper> objectMapperSupplier,
                           QueryExecutor queryExecutor,
                           HolderStoreStatements statements) {
-        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapper, queryExecutor);
+        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapperSupplier, queryExecutor);
         this.statements = statements;
     }
 
     @Override
-    public StoreResult<Holder> findById(String id) {
+    public StoreResult<Holder> findById(String participantContextId, String id) {
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                return ofNullable(findByIdInternal(connection, id))
+                return ofNullable(findByIdInternal(connection, participantContextId, id))
                         .map(StoreResult::success)
                         .orElseGet(() -> StoreResult.notFound(notFoundErrorMessage(id)));
             } catch (SQLException e) {
@@ -73,21 +74,24 @@ public class SqlHolderStore extends AbstractSqlStore implements HolderStore {
         var id = holder.getHolderId();
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, id) != null) {
+                if (findByIdInternal(connection, holder.getParticipantContextId(), id) != null) {
                     return alreadyExists(alreadyExistsErrorMessage(id));
                 }
 
                 var stmt = statements.getInsertTemplate();
-                queryExecutor.execute(connection, stmt,
+                var inserted = queryExecutor.execute(connection, stmt,
                         holder.getHolderId(),
                         holder.getParticipantContextId(),
                         holder.getDid(),
                         holder.getHolderName(),
                         holder.getCreatedAt(),
-                        holder.getCreatedAt(),
+                        holder.getLastModifiedAt(),
                         holder.isAnonymous(),
                         toJson(holder.getProperties())
                 );
+                if (inserted == 0) {
+                    return alreadyExists(alreadyExistsErrorMessage(id));
+                }
                 return success();
 
             } catch (SQLException e) {
@@ -104,16 +108,16 @@ public class SqlHolderStore extends AbstractSqlStore implements HolderStore {
         Objects.requireNonNull(id);
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, id) != null) {
+                if (findByIdInternal(connection, holder.getParticipantContextId(), id) != null) {
                     queryExecutor.execute(connection,
                             statements.getUpdateTemplate(),
-                            holder.getHolderId(),
                             holder.getDid(),
                             holder.getHolderName(),
                             holder.getCreatedAt(),
                             holder.getLastModifiedAt(),
                             holder.isAnonymous(),
                             toJson(holder.getProperties()),
+                            holder.getParticipantContextId(),
                             holder.getHolderId()
                     );
                     return StoreResult.success();
@@ -138,13 +142,13 @@ public class SqlHolderStore extends AbstractSqlStore implements HolderStore {
     }
 
     @Override
-    public StoreResult<Void> deleteById(String holderId) {
+    public StoreResult<Void> deleteById(String participantContextId, String holderId) {
         Objects.requireNonNull(holderId);
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, holderId) != null) {
+                if (findByIdInternal(connection, participantContextId, holderId) != null) {
                     var stmt = statements.getDeleteByIdTemplate();
-                    queryExecutor.execute(connection, stmt, holderId);
+                    queryExecutor.execute(connection, stmt, participantContextId, holderId);
                     return success();
                 }
                 return StoreResult.notFound(notFoundErrorMessage(holderId));
@@ -154,10 +158,10 @@ public class SqlHolderStore extends AbstractSqlStore implements HolderStore {
         });
     }
 
-    private Holder findByIdInternal(Connection connection, String id) {
+    private Holder findByIdInternal(Connection connection, String participantContextId, String id) {
         return transactionContext.execute(() -> {
             var stmt = statements.getFindByIdTemplate();
-            return queryExecutor.single(connection, false, this::mapResultSet, stmt, id);
+            return queryExecutor.single(connection, false, this::mapResultSet, stmt, participantContextId, id);
         });
     }
 

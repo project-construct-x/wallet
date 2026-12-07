@@ -14,8 +14,6 @@
 
 package org.eclipse.edc.identityhub.protocols.dcp.transform.to;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.core.type.TypeReference;
 import jakarta.json.JsonArray;
 import jakarta.json.JsonObject;
 import jakarta.json.JsonValue;
@@ -23,11 +21,13 @@ import org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialContainer;
 import org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialMessage;
 import org.eclipse.edc.jsonld.spi.JsonLdKeywords;
 import org.eclipse.edc.jsonld.spi.JsonLdNamespace;
-import org.eclipse.edc.jsonld.spi.transformer.AbstractNamespaceAwareJsonLdTransformer;
+import org.eclipse.edc.jsonld.spi.transformer.NamespacedJsonLdToModelTransformer;
 import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.transform.spi.TransformerContext;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.type.TypeReference;
 
 import java.util.Collections;
 import java.util.List;
@@ -38,7 +38,11 @@ import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialMess
 import static org.eclipse.edc.identityhub.protocols.dcp.spi.model.CredentialMessage.ISSUER_PID_TERM;
 
 
-public class JsonObjectToCredentialMessageTransformer extends AbstractNamespaceAwareJsonLdTransformer<JsonObject, CredentialMessage> {
+/**
+ * Transforms an expanded JSON-LD {@code CredentialMessage} into a {@link CredentialMessage}. The credentials are read
+ * from a {@code @json} literal into {@link CredentialContainer}s.
+ */
+public class JsonObjectToCredentialMessageTransformer extends NamespacedJsonLdToModelTransformer<JsonObject, CredentialMessage> {
 
     private final TypeManager typeManager;
     private final String typeContext;
@@ -63,6 +67,12 @@ public class JsonObjectToCredentialMessageTransformer extends AbstractNamespaceA
         var status = transformString(jsonObject.get(forNamespace(CredentialMessage.STATUS_TERM)), transformerContext);
         requestMessage.status(status);
 
+        // OPTIONAL, and only meaningful on a rejection
+        var rejectionReason = jsonObject.get(forNamespace(CredentialMessage.REJECTION_REASON_TERM));
+        if (rejectionReason != null) {
+            requestMessage.rejectionReason(transformString(rejectionReason, transformerContext));
+        }
+
         if (credentials != null) {
             ofNullable(readCredentialContainers(credentials, transformerContext))
                     .map(requestMessage::credentials);
@@ -78,7 +88,7 @@ public class JsonObjectToCredentialMessageTransformer extends AbstractNamespaceA
         try {
             return typeManager.getMapper(typeContext).readValue(rawJson.toString(), new TypeReference<>() {
             });
-        } catch (JsonProcessingException e) {
+        } catch (JacksonException e) {
             context.reportProblem("Error reading JSON literal: %s".formatted(e.getMessage()));
             return null;
         }

@@ -15,7 +15,6 @@
 package org.eclipse.edc.issuerservice.issuance.generator;
 
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialFormat;
-import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialStatus;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.CredentialSubject;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.DataModelVersion;
 import org.eclipse.edc.iam.verifiablecredentials.spi.model.Issuer;
@@ -36,6 +35,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -52,10 +52,24 @@ import static org.eclipse.edc.issuerservice.issuance.generator.Constants.VERIFIA
 import static org.eclipse.edc.issuerservice.issuance.generator.Constants.W3C_CREDENTIALS_URL_V2;
 import static org.eclipse.edc.jwt.spi.JwtRegisteredClaimNames.EXPIRATION_TIME;
 
+/**
+ * {@link CredentialGenerator} for {@link CredentialFormat#VC2_0_JOSE}. Creates VCDM 2.0 credentials and signs them as
+ * JWTs whose {@code typ} header is {@link #VC_JWT_MEDIA_TYPE} and whose claims are the properties of the credential
+ * itself. The claims of the credential subject are taken from the {@code credentialSubject} entry of the given claims,
+ * which must be present.
+ */
 public class JoseVcdm20CredentialGenerator implements CredentialGenerator {
+
+    /**
+     * Media type of a VCDM 2.0 credential secured with JOSE, see <a href="https://www.w3.org/TR/vc-jose-cose/">VC-JOSE-COSE</a>.
+     */
+    public static final String VC_JWT_MEDIA_TYPE = "vc+jwt";
+    private static final String JWT_TYPE_HEADER = "typ";
+    private static final TokenDecorator VC_JWT_TYPE_DECORATOR = builder -> builder.header(JWT_TYPE_HEADER, VC_JWT_MEDIA_TYPE);
 
     private final TokenGenerationService tokenGenerationService;
     private final Clock clock;
+    private final CredentialStatusClaims credentialStatusClaims = new CredentialStatusClaims();
 
     public JoseVcdm20CredentialGenerator(TokenGenerationService tokenGenerationService, Clock clock) {
         this.tokenGenerationService = tokenGenerationService;
@@ -72,14 +86,12 @@ public class JoseVcdm20CredentialGenerator implements CredentialGenerator {
             return subjectResult.mapFailure();
         }
 
-        var statusResult = createCredentialStatus(claims);
-
         var ctx = new ArrayList<>();
         ctx.add(W3C_CREDENTIALS_URL_V2);
         ctx.addAll(definition.getAdditionalContext());
         //noinspection unchecked
         var builder = VerifiableCredential.Builder.newInstance()
-                .id(UUID.randomUUID().toString())
+                .id("urn:uuid:" + UUID.randomUUID())
                 .issuer(new Issuer(issuerId))
                 .contexts(ctx)
                 .dataModelVersion(DataModelVersion.V_2_0)
@@ -91,8 +103,6 @@ public class JoseVcdm20CredentialGenerator implements CredentialGenerator {
                         .claims(subjectResult.getContent())
                         .build());
 
-        statusResult.onSuccess(builder::credentialStatus);
-
         if (claims.containsKey(NAME)) {
             builder.name((String) claims.get(NAME));
         }
@@ -102,7 +112,7 @@ public class JoseVcdm20CredentialGenerator implements CredentialGenerator {
 
         var credential = builder.build();
 
-        return signCredentialInternal(participantContextId, credential, privateKeyAlias, publicKeyId, issuerId, VERIFIABLE_CREDENTIAL, definition.getCredentialType())
+        return signCredentialInternal(participantContextId, credential, privateKeyAlias, publicKeyId, VERIFIABLE_CREDENTIAL, definition.getCredentialType())
                 .map(token -> new VerifiableCredentialContainer(token, CredentialFormat.VC2_0_JOSE, credential));
     }
 
@@ -110,17 +120,12 @@ public class JoseVcdm20CredentialGenerator implements CredentialGenerator {
     public Result<String> signCredential(String participantContextId, VerifiableCredential credential, String privateKeyAlias,
                                          String publicKeyId) {
 
-        var issuerId = credential.getIssuer().id();
         var type = credential.getType().toArray(new String[0]);
 
-        return signCredentialInternal(participantContextId, credential, privateKeyAlias, publicKeyId, issuerId, type);
+        return signCredentialInternal(participantContextId, credential, privateKeyAlias, publicKeyId, type);
     }
 
-    private Result<String> signCredentialInternal(String participantContextId, VerifiableCredential credential, String privateKeyAlias, String publicKeyId, String issuerId, String... types) {
-        var composedKeyId = publicKeyId.startsWith(issuerId)
-                ? publicKeyId
-                : issuerId + "#" + publicKeyId;
-
+    private Result<String> signCredentialInternal(String participantContextId, VerifiableCredential credential, String privateKeyAlias, String publicKeyId, String... types) {
         TokenDecorator decorator = tokenBuilder -> {
             var vcClaim = createVcClaim(credential, types);
             vcClaim.forEach(tokenBuilder::claims);
@@ -133,14 +138,16 @@ public class JoseVcdm20CredentialGenerator implements CredentialGenerator {
         };
 
         return tokenGenerationService
-                .generate(participantContextId, privateKeyAlias, decorator, new KeyIdDecorator(composedKeyId))
+                .generate(participantContextId, privateKeyAlias, decorator, new KeyIdDecorator(publicKeyId), VC_JWT_TYPE_DECORATOR)
                 .map(TokenRepresentation::getToken);
     }
 
     private Map<String, Object> createVcClaim(VerifiableCredential credential, String... types) {
-
+        var ctx = new LinkedHashSet<>();
+        ctx.add(W3C_CREDENTIALS_URL_V2);
+        ctx.addAll(credential.getContext());
         var claims = new HashMap<>(
-                Map.of(JsonLdKeywords.CONTEXT, List.of("https://www.w3.org/ns/credentials/v2"),
+                Map.of(JsonLdKeywords.CONTEXT, ctx,
                         TYPE, Arrays.asList(types),
                         ID, credential.getId(),
                         VALID_FROM, credential.getIssuanceDate().toString(),
@@ -157,15 +164,12 @@ public class JoseVcdm20CredentialGenerator implements CredentialGenerator {
             claims.put(NAME, credential.getName());
         }
 
-        var status = credentialStatusClaims(credential);
-        if (!status.isEmpty()) {
-            claims.put(CREDENTIAL_STATUS, status);
-        }
+        credentialStatusClaims.of(credential).ifPresent(status -> claims.put(CREDENTIAL_STATUS, status));
         return claims;
     }
 
     private List<Map<String, Object>> credentialSubjectClaims(VerifiableCredential verifiableCredential) {
-        return verifiableCredential.getCredentialSubject().stream().map(CredentialSubject::getClaims).toList();
+        return verifiableCredential.getCredentialSubject().stream().map(CredentialSubjectClaims::of).toList();
     }
 
     @SuppressWarnings("unchecked")
@@ -174,28 +178,5 @@ public class JoseVcdm20CredentialGenerator implements CredentialGenerator {
             return Result.failure("Missing credentialSubject in claims");
         }
         return Result.success((Map<String, Object>) claims.get(CREDENTIAL_SUBJECT));
-    }
-
-    private Map<String, Object> credentialStatusClaims(VerifiableCredential verifiableCredential) {
-        if (verifiableCredential.getCredentialStatus().isEmpty()) {
-            return Map.of();
-        }
-        var status = verifiableCredential.getCredentialStatus().get(0);
-        var statusMap = new HashMap<String, Object>(Map.of(ID, status.id(),
-                "type", status.type()));
-        statusMap.putAll(status.additionalProperties());
-        return statusMap;
-    }
-
-    @SuppressWarnings("unchecked")
-    private Result<CredentialStatus> createCredentialStatus(Map<String, Object> claims) {
-        if (!claims.containsKey(CREDENTIAL_STATUS)) {
-            return Result.failure("no credentialStatus in claims");
-        }
-        var statusClaims = (Map<String, Object>) claims.get(CREDENTIAL_STATUS);
-
-        return Result.success(new CredentialStatus((String) statusClaims.get(ID),
-                (String) statusClaims.get("type"),
-                statusClaims));
     }
 }

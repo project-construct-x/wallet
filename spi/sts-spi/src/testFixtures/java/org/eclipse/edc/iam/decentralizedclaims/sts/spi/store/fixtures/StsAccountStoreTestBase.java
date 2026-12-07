@@ -98,7 +98,7 @@ public abstract class StsAccountStoreTestBase {
                     .peek(getStsClientStore()::create)
                     .toList();
 
-            var result = getStsClientStore().findAll(QuerySpec.max());
+            var result = getStsClientStore().findAll(QuerySpec.none());
 
             assertThat(result).hasSize(clients.size())
                     .usingRecursiveFieldByFieldElementComparator()
@@ -115,7 +115,24 @@ public abstract class StsAccountStoreTestBase {
             assertThat(saveResult.failed()).isTrue();
             assertThat(saveResult.reason()).isEqualTo(ALREADY_EXISTS);
 
-            var result = getStsClientStore().findAll(QuerySpec.max());
+            var result = getStsClientStore().findAll(QuerySpec.none());
+
+            assertThat(result).hasSize(1)
+                    .usingRecursiveFieldByFieldElementComparator()
+                    .containsExactly(client);
+        }
+
+        @Test
+        @DisplayName("Shouldn't save a client whose client ID is already taken by another client")
+        void clientIdAlreadyExists_shouldNotSave() {
+            var client = createClient("id", "secret-alias", "client-id");
+            getStsClientStore().create(client);
+            var saveResult = getStsClientStore().create(createClient("other-id", "other-secret-alias", "client-id"));
+
+            assertThat(saveResult.failed()).isTrue();
+            assertThat(saveResult.reason()).isEqualTo(ALREADY_EXISTS);
+
+            var result = getStsClientStore().findAll(QuerySpec.none());
 
             assertThat(result).hasSize(1)
                     .usingRecursiveFieldByFieldElementComparator()
@@ -133,7 +150,7 @@ public abstract class StsAccountStoreTestBase {
                     .peek(getStsClientStore()::create)
                     .collect(Collectors.toList());
 
-            assertThat(getStsClientStore().findAll(QuerySpec.max())).hasSize(size)
+            assertThat(getStsClientStore().findAll(QuerySpec.none())).hasSize(size)
                     .usingRecursiveFieldByFieldElementComparator()
                     .isSubsetOf(all);
         }
@@ -343,7 +360,7 @@ public abstract class StsAccountStoreTestBase {
             assertThat(result.failed()).isTrue();
             assertThat(result.reason()).isEqualTo(NOT_FOUND);
 
-            var existing = getStsClientStore().findAll(QuerySpec.max());
+            var existing = getStsClientStore().findAll(QuerySpec.none());
 
             assertThat(existing).hasSize(0);
         }
@@ -381,13 +398,13 @@ public abstract class StsAccountStoreTestBase {
         void shouldDelete() {
             var client = createClient(getRandomId(), "alias", getRandomId());
             getStsClientStore().create(client);
-            assertThat(getStsClientStore().findAll(QuerySpec.max())).hasSize(1);
+            assertThat(getStsClientStore().findAll(QuerySpec.none())).hasSize(1);
 
             var deleted = getStsClientStore().deleteById(client.getId());
 
             assertThat(deleted.succeeded()).isTrue();
             assertThat(deleted.getContent()).isNotNull().usingRecursiveComparison().isEqualTo(client);
-            assertThat(getStsClientStore().findAll(QuerySpec.max())).isEmpty();
+            assertThat(getStsClientStore().findAll(QuerySpec.none())).isEmpty();
         }
 
         @Test

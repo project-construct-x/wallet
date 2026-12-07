@@ -22,10 +22,9 @@ dependencies {
 
     api(project(":spi:issuerservice:issuerservice-credential-spi"))
 
-    implementation(libs.edc.spi.transaction)
+    implementation(libs.edc.spi.core)
     implementation(libs.jakarta.rsApi)
-    implementation(libs.edc.spi.web)
-    implementation(libs.edc.lib.jsonld)
+    implementation(libs.edc.lib.core)
 
     testImplementation(libs.edc.junit)
     testImplementation(libs.restAssured)

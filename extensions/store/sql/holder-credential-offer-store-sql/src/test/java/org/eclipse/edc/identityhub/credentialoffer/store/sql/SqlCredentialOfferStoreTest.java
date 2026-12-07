@@ -22,11 +22,8 @@ import org.eclipse.edc.json.JacksonTypeManager;
 import org.eclipse.edc.junit.annotations.PostgresqlIntegrationTest;
 import org.eclipse.edc.junit.testfixtures.TestUtils;
 import org.eclipse.edc.sql.QueryExecutor;
-import org.eclipse.edc.sql.lease.BaseSqlLeaseStatements;
-import org.eclipse.edc.sql.lease.SqlLeaseContextBuilderImpl;
-import org.eclipse.edc.sql.lease.spi.LeaseStatements;
-import org.eclipse.edc.sql.testfixtures.LeaseUtil;
 import org.eclipse.edc.sql.testfixtures.PostgresqlStoreSetupExtension;
+import org.eclipse.edc.sql.testfixtures.RowLeaseUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -37,24 +34,20 @@ import java.time.Duration;
 @ExtendWith(PostgresqlStoreSetupExtension.class)
 class SqlCredentialOfferStoreTest extends CredentialOfferStoreTestBase {
 
-    private final LeaseStatements leaseStatements = new BaseSqlLeaseStatements();
-
     private CredentialOfferStoreStatements statements;
     private SqlCredentialOfferStore store;
-    private LeaseUtil leaseUtil;
+    private RowLeaseUtil leaseUtil;
 
     @BeforeEach
     void setup(PostgresqlStoreSetupExtension extension, QueryExecutor queryExecutor) {
         var typeManager = new JacksonTypeManager();
 
-        statements = new PostgresDialectStatements(leaseStatements, clock);
-        var leaseContextBuilder = SqlLeaseContextBuilderImpl.with(extension.getTransactionContext(), RUNTIME_ID, statements.getCredentialOffersTable(), leaseStatements, clock, queryExecutor);
+        statements = new PostgresDialectStatements(clock);
 
         store = new SqlCredentialOfferStore(extension.getDataSourceRegistry(), extension.getDatasourceName(),
-                extension.getTransactionContext(), typeManager.getMapper(), queryExecutor, statements, leaseContextBuilder);
+                extension.getTransactionContext(), typeManager::getMapper, queryExecutor, statements, RUNTIME_ID, clock);
 
-
-        leaseUtil = new LeaseUtil(extension.getTransactionContext(), extension::getConnection, statements.getCredentialOffersTable(), leaseStatements, clock);
+        leaseUtil = new RowLeaseUtil(extension.getTransactionContext(), extension::getConnection, statements, statements.getCredentialOffersTable(), clock);
 
         var schema = TestUtils.getResourceFileContentAsString("credential-offer-schema.sql");
         extension.runQuery(schema);
@@ -63,7 +56,6 @@ class SqlCredentialOfferStoreTest extends CredentialOfferStoreTestBase {
     @AfterEach
     void tearDown(PostgresqlStoreSetupExtension extension) {
         extension.runQuery("DROP TABLE " + statements.getCredentialOffersTable() + " CASCADE");
-        extension.runQuery("DROP TABLE " + leaseStatements.getLeaseTableName() + " CASCADE");
     }
 
     @Override

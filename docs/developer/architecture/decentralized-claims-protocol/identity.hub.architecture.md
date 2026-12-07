@@ -86,6 +86,17 @@ enum VcStatus {
 }
 ```
 
+On the holder side, `REQUESTED` marks a credential whose automatic renewal is under way: the credential watchdog parks
+it there and links it, via the `renewalRequestId` metadata entry, to the `HolderCredentialRequest` that renews it. A
+renewal that fails releases the credential again, recording the reason under `renewalError`, so that it is tracked as
+before and renewed anew on a later run. That run waits for 5 minutes after the first failure, and twice as long after
+every further failure in a row, up to 6 hours, recording the count under `renewalFailures` and the earliest time of the
+next renewal under `renewalNotBefore`.
+
+`ERROR` marks a credential whose status the credential watchdog could not determine, for example because its status
+list credential could not be downloaded. The watchdog keeps checking such a credential, so it returns to the state its
+status list and validity dates imply as soon as a check succeeds again.
+
 There are three areas in which a `VerifiableCredentialResource` will be used:
 
 1. _on the holder side_: the older manages credentials and uses them in verifiable presentations
@@ -388,8 +399,60 @@ requests.
 > The `CredentialRequestManager` is cluster-aware and will guarantee operations are not duplicated across nodes via
 > locking.
 
+A runtime whose lease on a `HolderCredentialRequest` expires while it is still processing it cannot save it anymore once
+another runtime has saved it: the `HolderCredentialRequestStore` saves a `HolderCredentialRequest` only if its state
+timestamp in the store is still the one it was read with (`HolderCredentialRequest#getStoredStateTimestamp`). Stores
+backed by a shared database must therefore implement that check.
+
 The `CredentialRequestManager` will delegate to the EDC `PolicyEngine` to ensure the `issuancePolicy`
 and `reissuancePolicy` are evaluated when a self-issued ID token is generated as part of an issuer request.
+
+If a credential request cannot be sent, e.g. because the issuer is unavailable or answers with a server error, it is
+retried with a growing delay: the n-th retry waits the base delay times 2 to the power of n, but at most the maximum
+delay. By default, the retries are 2 s, 4 s, ..., 256 s apart, and 5 min after that, so that a request keeps being
+retried for about six hours. An issuer that answers with a client error (4xx) would refuse a retry as well, so the
+request fails right away. The following settings control this:
+
+| Setting                                                 | Description                                                  | Default  |
+|---------------------------------------------------------|--------------------------------------------------------------|----------|
+| `edc.iam.credential.request.send.retry.limit`           | How many times sending a request is retried before it fails  | `80`     |
+| `edc.iam.credential.request.send.retry.base-delay.ms`   | The base delay of retries in milliseconds                    | `1000`   |
+| `edc.iam.credential.request.send.retry.max-delay.ms`    | The maximum delay between two retries in milliseconds        | `300000` |
+| `edc.iam.credential.request.state-machine.iteration-wait-millis` | How long the state machine waits between iterations in milliseconds | `1000` |
+| `edc.iam.credential.request.state-machine.batch-size`   | How many credential requests are processed per iteration     | `10`     |
+
+The state machine leases a batch of credential requests at once. It prepares them one by one, i.e. resolves the
+issuer's endpoint and creates the self-issued ID token, and sends them asynchronously: it goes on with the next credential
+request while waiting for the issuer, so that the credential requests of a batch are sent concurrently. How many are in
+flight at once is limited by the runtime's HTTP client, with `edc.http.client.max.requests` in total and
+`edc.http.client.max.requests.per.host` per issuer (`64` and `5` by default). A deployment in which many participants
+request credentials from the same issuer may raise the latter.
+
+The lease must outlast the processing of the whole batch, otherwise another runtime may send the same credential
+requests in the meantime. So the credential requests are sent with a call timeout, and without retries of the HTTP
+client, as the state machine retries them anyway. A warning is logged if the batch size times the call timeout is not
+less than the lease duration.
+
+| Setting                                                          | Description                                                          | Default  |
+|------------------------------------------------------------------|----------------------------------------------------------------------|----------|
+| `edc.iam.credential.request.state-machine.lease-duration-millis` | How long the credential requests of a batch are leased, in milliseconds | `300000` |
+| `edc.iam.credential.request.send.connect-timeout.ms`             | How long connecting to the issuer may take, in milliseconds          | `5000`   |
+| `edc.iam.credential.request.send.call-timeout.ms`                | How long sending a credential request may take, in milliseconds      | `15000`  |
+
+The issuer's `IssuerService` endpoint is taken from its DID document, so whoever controls that document decides where
+IdentityHub sends credential requests, status queries and, for credential offers, metadata requests. Deployments in which
+participants or issuers are not trusted to only publish endpoints of legitimate issuers should therefore restrict these
+requests to `https` URLs whose host resolves to public addresses, i.e. not to loopback, link-local, private, unique local
+or shared (carrier-grade NAT) addresses. Redirects are not followed then. Hosts that are exempt from these restrictions,
+e.g. an issuer running in the same cluster, can be allow-listed. The restriction is disabled by default, as issuers that
+run in the same cluster as IdentityHub are commonly reached at internal addresses. Note that the target host is not
+resolved by IdentityHub if its HTTP client is configured to use a proxy, in which case the proxy needs to restrict the
+hosts it connects to.
+
+| Setting                                 | Description                                                                                      | Default |
+|-----------------------------------------|--------------------------------------------------------------------------------------------------|---------|
+| `edc.iam.issuer.endpoint.restrict`      | Whether requests to issuers are restricted to public HTTPS hosts, and redirects are not followed | `false` |
+| `edc.iam.issuer.endpoint.allowed.hosts` | Comma-separated host names or IP addresses that are exempt from the restriction                  | none    |
 
 Request operations publish events.
 
@@ -422,6 +485,12 @@ resolve foreign DID documents. Note also this service is intended for internal u
 through specific DID methods that work directly with a VDR.
 
 The `DidDocumentService` uses the `DidResourceStore` internally.
+
+Every change of a DID document, e.g. adding a service endpoint, adding or removing the key of an activated or revoked key
+pair, or publishing it, reads the `DidResource` with `DidResourceStore#queryForUpdate` and writes the whole document
+back. The lookup locks the `DidResource` until the transaction completes, so that concurrent changes, e.g. on several
+runtimes, can not overwrite each other. Stores backed by a shared database must therefore implement `queryForUpdate` with
+a row lock. Publishers are called while the lock is held, so they should not perform long-running operations.
 
 ## 3.7. Auth/Permission Module
 

@@ -26,15 +26,19 @@ import org.eclipse.edc.iam.did.spi.document.DidDocument;
 import org.eclipse.edc.identityhub.api.Versions;
 import org.eclipse.edc.identityhub.spi.did.DidDocumentService;
 import org.eclipse.edc.spi.query.QuerySpec;
+import org.eclipse.edc.spi.query.SortOrder;
 import org.eclipse.edc.web.spi.exception.InvalidRequestException;
 
 import java.util.Collection;
 
 import static org.eclipse.edc.identityhub.spi.authorization.AuthorizationResultHandler.exceptionMapper;
 
+/**
+ * Serves the {@link GetAllDidsApi} under {@code /v1/dids}, which requires the {@code identity-api:admin} scope.
+ */
 @Produces(MediaType.APPLICATION_JSON)
 @Consumes(MediaType.APPLICATION_JSON)
-@Path(Versions.UNSTABLE + "/dids")
+@Path(Versions.STABLE + "/dids")
 public class GetAllDidsApiController implements GetAllDidsApi {
     private final DidDocumentService documentService;
 
@@ -51,7 +55,8 @@ public class GetAllDidsApiController implements GetAllDidsApi {
         if (offset < 0 || limit < 0) {
             throw new InvalidRequestException("offset and limit must be > 0");
         }
-        return documentService.queryDocuments(QuerySpec.Builder.newInstance().offset(offset).limit(limit).build())
+        return documentService.queryDocuments(QuerySpec.Builder.newInstance().offset(offset).limit(limit)
+                        .sortField("did").sortOrder(SortOrder.ASC).build())
                 .orElseThrow(exceptionMapper(DidDocument.class));
     }
 }

@@ -15,7 +15,9 @@
 package org.eclipse.edc.identityhub.store.sql.credentialrequest.schema;
 
 import org.eclipse.edc.identityhub.spi.credential.request.store.HolderCredentialRequestStore;
+import org.eclipse.edc.identityhub.statemachine.IdentityHubStateMachineConfiguration;
 import org.eclipse.edc.identityhub.store.sql.credentialrequest.schema.schema.postgres.PostgresDialectStatements;
+import org.eclipse.edc.runtime.metamodel.annotation.Configuration;
 import org.eclipse.edc.runtime.metamodel.annotation.Extension;
 import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Provider;
@@ -25,15 +27,24 @@ import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.sql.QueryExecutor;
 import org.eclipse.edc.sql.bootstrapper.SqlSchemaBootstrapper;
-import org.eclipse.edc.sql.lease.spi.SqlLeaseContextBuilderProvider;
 import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 
 import java.time.Clock;
 
-@Extension(value = SqlHolderCredentialRequestStoreExtension.NAME)
+import static org.eclipse.edc.sql.SqlPersistenceFeature.FEATURE_KEY;
+import static org.eclipse.edc.sql.SqlPersistenceFeature.POSTGRES;
+
+/**
+ * Provides the SQL-backed {@link HolderCredentialRequestStore} and registers its schema with the
+ * {@link SqlSchemaBootstrapper}. Falls back to the {@link PostgresDialectStatements} if no
+ * {@link HolderCredentialRequestStoreStatements} are provided. The store leases requests in the name of the runtime ID,
+ * for the duration set by {@code edc.iam.credential.request.state-machine.lease-duration-millis}. Bound to
+ * {@code edc.feature.persistence=postgres}.
+ */
+@Extension(value = SqlHolderCredentialRequestStoreExtension.NAME, featureKey = FEATURE_KEY, featureValue = POSTGRES)
 public class SqlHolderCredentialRequestStoreExtension implements ServiceExtension {
-    public static final String NAME = "Issuance Process SQL Store Extension";
+    public static final String NAME = "Holder Credential Request SQL Store Extension";
 
     @Setting(description = "The datasource to be used", defaultValue = DataSourceRegistry.DEFAULT_DATASOURCE, key = "edc.sql.store.credentialrequest.datasource")
     private String dataSourceName;
@@ -51,8 +62,9 @@ public class SqlHolderCredentialRequestStoreExtension implements ServiceExtensio
     @Inject
     private SqlSchemaBootstrapper sqlSchemaBootstrapper;
 
-    @Inject
-    private SqlLeaseContextBuilderProvider contextBuilderProvider;
+    // the state machine of the credential requests leases them for as long as it may take to process a batch of them
+    @Configuration(context = "edc.iam.credential.request")
+    private IdentityHubStateMachineConfiguration stateMachineConfiguration;
 
     @Inject
     private Clock clock;
@@ -65,12 +77,12 @@ public class SqlHolderCredentialRequestStoreExtension implements ServiceExtensio
 
     @Provider
     public HolderCredentialRequestStore createSqlStore(ServiceExtensionContext context) {
-        return new SqlHolderCredentialRequestStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager.getMapper(),
-                queryExecutor, getStatementImpl(), contextBuilderProvider.createContextBuilder(getStatementImpl().getHolderCredentialRequestTable()));
+        return new SqlHolderCredentialRequestStore(dataSourceRegistry, dataSourceName, transactionContext, typemanager::getMapper,
+                queryExecutor, getStatementImpl(), context.getRuntimeId(), clock, stateMachineConfiguration.leaseDuration());
     }
 
     private HolderCredentialRequestStoreStatements getStatementImpl() {
-        return statements != null ? statements : new PostgresDialectStatements(contextBuilderProvider.getStatements(), clock);
+        return statements != null ? statements : new PostgresDialectStatements(clock);
     }
 
 }

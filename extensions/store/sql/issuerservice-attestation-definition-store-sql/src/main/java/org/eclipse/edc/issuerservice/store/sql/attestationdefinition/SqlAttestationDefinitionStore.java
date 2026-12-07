@@ -14,8 +14,6 @@
 
 package org.eclipse.edc.issuerservice.store.sql.attestationdefinition;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.edc.issuerservice.spi.issuance.attestation.AttestationDefinitionStore;
 import org.eclipse.edc.issuerservice.spi.issuance.model.AttestationDefinition;
 import org.eclipse.edc.issuerservice.spi.issuance.model.CredentialDefinition;
@@ -27,6 +25,8 @@ import org.eclipse.edc.sql.store.AbstractSqlStore;
 import org.eclipse.edc.transaction.datasource.spi.DataSourceRegistry;
 import org.eclipse.edc.transaction.spi.TransactionContext;
 import org.jetbrains.annotations.Nullable;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.type.MapType;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -34,9 +34,11 @@ import java.sql.SQLException;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 import static org.eclipse.edc.spi.result.StoreResult.alreadyExists;
 import static org.eclipse.edc.spi.result.StoreResult.success;
+import static tools.jackson.databind.type.TypeFactory.createDefaultInstance;
 
 
 /**
@@ -44,26 +46,23 @@ import static org.eclipse.edc.spi.result.StoreResult.success;
  */
 public class SqlAttestationDefinitionStore extends AbstractSqlStore implements AttestationDefinitionStore {
 
-    private static final TypeReference<Map<String, Object>> CONFIG_REF = new TypeReference<>() {
-    };
-
     private final AttestationDefinitionStoreStatements statements;
 
     public SqlAttestationDefinitionStore(DataSourceRegistry dataSourceRegistry,
                                          String dataSourceName,
                                          TransactionContext transactionContext,
-                                         ObjectMapper objectMapper,
+                                         Supplier<ObjectMapper> objectMapperSupplier,
                                          QueryExecutor queryExecutor,
                                          AttestationDefinitionStoreStatements statements) {
-        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapper, queryExecutor);
+        super(dataSourceRegistry, dataSourceName, transactionContext, objectMapperSupplier, queryExecutor);
         this.statements = statements;
     }
 
     @Override
-    public @Nullable AttestationDefinition resolveDefinition(String id) {
+    public @Nullable AttestationDefinition resolveDefinition(String participantContextId, String id) {
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                return findByIdInternal(connection, id);
+                return findByIdInternal(connection, participantContextId, id);
             } catch (SQLException e) {
                 throw new EdcPersistenceException(e);
             }
@@ -75,19 +74,23 @@ public class SqlAttestationDefinitionStore extends AbstractSqlStore implements A
         var id = attestationDefinition.getId();
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, id) != null) {
+                if (findByIdInternal(connection, attestationDefinition.getParticipantContextId(), id) != null) {
                     return alreadyExists(alreadyExistsErrorMessage(id));
                 }
 
                 var stmt = statements.getInsertTemplate();
-                queryExecutor.execute(connection, stmt,
+                var inserted = queryExecutor.execute(connection, stmt,
                         id,
                         attestationDefinition.getParticipantContextId(),
                         attestationDefinition.getAttestationType(),
                         toJson(attestationDefinition.getConfiguration()),
+                        toJson(attestationDefinition.getPrivateProperties()),
                         attestationDefinition.getCreatedAt(),
                         attestationDefinition.getLastModifiedAt()
                 );
+                if (inserted == 0) {
+                    return alreadyExists(alreadyExistsErrorMessage(id));
+                }
                 return success();
 
             } catch (SQLException e) {
@@ -104,13 +107,15 @@ public class SqlAttestationDefinitionStore extends AbstractSqlStore implements A
         Objects.requireNonNull(id);
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, id) != null) {
+                if (findByIdInternal(connection, attestationDefinition.getParticipantContextId(), id) != null) {
 
                     queryExecutor.execute(connection,
                             statements.getUpdateTemplate(),
                             attestationDefinition.getAttestationType(),
                             toJson(attestationDefinition.getConfiguration()),
+                            toJson(attestationDefinition.getPrivateProperties()),
                             attestationDefinition.getLastModifiedAt(),
+                            attestationDefinition.getParticipantContextId(),
                             id
                     );
                     return StoreResult.success();
@@ -123,13 +128,13 @@ public class SqlAttestationDefinitionStore extends AbstractSqlStore implements A
     }
 
     @Override
-    public StoreResult<Void> deleteById(String id) {
+    public StoreResult<Void> deleteById(String participantContextId, String id) {
         Objects.requireNonNull(id);
         return transactionContext.execute(() -> {
             try (var connection = getConnection()) {
-                if (findByIdInternal(connection, id) != null) {
+                if (findByIdInternal(connection, participantContextId, id) != null) {
                     var stmt = statements.getDeleteByIdTemplate();
-                    queryExecutor.execute(connection, stmt, id);
+                    queryExecutor.execute(connection, stmt, participantContextId, id);
                     return success();
                 }
                 return StoreResult.notFound(notFoundErrorMessage(id));
@@ -151,10 +156,10 @@ public class SqlAttestationDefinitionStore extends AbstractSqlStore implements A
         });
     }
 
-    private AttestationDefinition findByIdInternal(Connection connection, String id) {
+    private AttestationDefinition findByIdInternal(Connection connection, String participantContextId, String id) {
         return transactionContext.execute(() -> {
             var stmt = statements.getFindByIdTemplate();
-            return queryExecutor.single(connection, false, this::mapResultSet, stmt, id);
+            return queryExecutor.single(connection, false, this::mapResultSet, stmt, participantContextId, id);
         });
     }
 
@@ -164,15 +169,21 @@ public class SqlAttestationDefinitionStore extends AbstractSqlStore implements A
         var participantContextId = resultSet.getString(statements.getParticipantContextIdColumn());
         var type = resultSet.getString(statements.getAttestationTypeColumn());
         var config = resultSet.getString(statements.getConfigurationColumn());
+        var privateProperties = resultSet.getString(statements.getPrivatePropertiesColumn());
         var createdAt = resultSet.getLong(statements.getCreateTimestampColumn());
         var lastModifiedAt = resultSet.getLong(statements.getLastModifiedTimestampColumn());
         return AttestationDefinition.Builder.newInstance()
                 .id(id)
                 .participantContextId(participantContextId)
                 .attestationType(type)
-                .configuration(fromJson(config, CONFIG_REF))
+                .configuration(fromJson(config, map()))
+                .privateProperties(fromJson(privateProperties, map()))
                 .createdAt(createdAt)
                 .lastModifiedAt(lastModifiedAt)
                 .build();
+    }
+
+    private MapType map() {
+        return createDefaultInstance().constructMapType(Map.class, String.class, Object.class);
     }
 }

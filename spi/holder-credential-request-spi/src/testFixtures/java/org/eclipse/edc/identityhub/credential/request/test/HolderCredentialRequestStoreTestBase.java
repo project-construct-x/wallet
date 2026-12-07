@@ -37,7 +37,10 @@ import static java.util.stream.IntStream.range;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.eclipse.edc.identityhub.spi.credential.request.model.HolderRequestState.CREATED;
+import static org.eclipse.edc.identityhub.spi.credential.request.model.HolderRequestState.ERROR;
 import static org.eclipse.edc.identityhub.spi.credential.request.model.HolderRequestState.ISSUED;
+import static org.eclipse.edc.identityhub.spi.credential.request.model.HolderRequestState.REQUESTED;
+import static org.eclipse.edc.identityhub.spi.credential.request.model.HolderRequestState.REQUESTING;
 import static org.eclipse.edc.spi.persistence.StateEntityStore.hasState;
 import static org.eclipse.edc.spi.query.Criterion.criterion;
 import static org.hamcrest.Matchers.hasSize;
@@ -96,13 +99,87 @@ public abstract class HolderCredentialRequestStoreTestBase {
     class Save {
 
         @Test
-        void save() {
+        void save_whenNotExists_shouldCreate() {
+            var request = createHolderRequest();
 
+            AbstractResultAssert.assertThat(getStore().save(request)).isSucceeded();
+
+            assertThat(getStore().findById(request.getId())).usingRecursiveComparison().isEqualTo(request);
         }
 
         @Test
-        void save_whenAlreadyExists_expectUpdate() {
+        void save_whenSavedAgain_shouldUpdate() {
+            var request = createHolderRequest();
+            getStore().save(request);
+            request.transitionRequesting();
 
+            AbstractResultAssert.assertThat(getStore().save(request)).isSucceeded();
+
+            assertThat(getStore().findById(request.getId()).stateAsEnum()).isEqualTo(REQUESTING);
+        }
+
+        @Test
+        void save_withSameIdExists_shouldFailWithConflict() {
+            getStore().save(createHolderRequest("id", CREATED));
+            var newRequest = createHolderRequest("id", REQUESTED);
+
+            AbstractResultAssert.assertThat(getStore().save(newRequest)).isFailed()
+                    .extracting(StoreFailure::getReason)
+                    .isEqualTo(StoreFailure.Reason.CONFLICT);
+            assertThat(getStore().findById("id").stateAsEnum()).isEqualTo(CREATED);
+        }
+    }
+
+    @Nested
+    class Version {
+
+        @Test
+        void save_shouldIncrementVersion() {
+            var request = createHolderRequest();
+            assertThat(request.getVersion()).isZero();
+
+            getStore().save(request);
+
+            assertThat(request.getVersion()).isEqualTo(1);
+            assertThat(getStore().findById(request.getId()).getVersion()).isEqualTo(1);
+
+            request.transitionRequesting();
+            getStore().save(request);
+
+            assertThat(request.getVersion()).isEqualTo(2);
+            assertThat(getStore().findById(request.getId()).getVersion()).isEqualTo(2);
+        }
+
+        @Test
+        void save_shouldFailWithConflict_whenEntityIsStale() {
+            var request = createHolderRequest();
+            getStore().save(request);
+            var first = getStore().findById(request.getId());
+            var stale = getStore().findById(request.getId());
+            first.transitionRequesting();
+            AbstractResultAssert.assertThat(getStore().save(first)).isSucceeded();
+
+            stale.transitionError("stale");
+
+            AbstractResultAssert.assertThat(getStore().save(stale)).isFailed()
+                    .extracting(StoreFailure::getReason)
+                    .isEqualTo(StoreFailure.Reason.CONFLICT);
+            assertThat(getStore().findById(request.getId()).stateAsEnum()).isEqualTo(REQUESTING);
+        }
+
+        @Test
+        void findByIdAndLease_shouldReturnLatestVersion() {
+            var request = createHolderRequest();
+            getStore().save(request);
+            request.transitionRequesting();
+            getStore().save(request);
+
+            var leased = getStore().findByIdAndLease(request.getId());
+
+            AbstractResultAssert.assertThat(leased).isSucceeded().satisfies(r -> {
+                assertThat(r.getVersion()).isEqualTo(2);
+                assertThat(r.stateAsEnum()).isEqualTo(REQUESTING);
+            });
         }
     }
 
@@ -114,6 +191,37 @@ public abstract class HolderCredentialRequestStoreTestBase {
 
         @Test
         void findById_whenNotFound_expectNotFound() {
+        }
+    }
+
+    @Nested
+    class DeleteById {
+        @Test
+        void deleteById() {
+            var request = createHolderRequest();
+            getStore().save(request);
+
+            AbstractResultAssert.assertThat(getStore().deleteById(request.getId())).isSucceeded();
+            assertThat(getStore().findById(request.getId())).isNull();
+        }
+
+        @Test
+        void deleteById_whenNotFound_expectNotFound() {
+            AbstractResultAssert.assertThat(getStore().deleteById("not-existing-id")).isFailed()
+                    .extracting(StoreFailure::getReason)
+                    .isEqualTo(StoreFailure.Reason.NOT_FOUND);
+        }
+
+        @Test
+        void deleteById_whenLeasedBySomeoneElse_expectAlreadyLeased() {
+            var request = createHolderRequest();
+            getStore().save(request);
+            leaseEntity(request.getId(), "someone-else");
+
+            AbstractResultAssert.assertThat(getStore().deleteById(request.getId())).isFailed()
+                    .extracting(StoreFailure::getReason)
+                    .isEqualTo(StoreFailure.Reason.ALREADY_LEASED);
+            assertThat(getStore().findById(request.getId())).isNotNull();
         }
     }
 
@@ -438,6 +546,26 @@ public abstract class HolderCredentialRequestStoreTestBase {
 
             var result = getStore().query(query);
             assertThat(result).hasSize(1).usingRecursiveFieldByFieldElementComparator().containsExactly(request);
+        }
+
+        @Test
+        void queryByParticipantIssuerDidAndStates() {
+            getStore().save(createHolderRequestBuilder().id("created").state(CREATED.code()).build());
+            getStore().save(createHolderRequestBuilder().id("requesting").state(REQUESTING.code()).build());
+            getStore().save(createHolderRequestBuilder().id("requested").state(REQUESTED.code()).build());
+            getStore().save(createHolderRequestBuilder().id("issued").state(ISSUED.code()).build());
+            getStore().save(createHolderRequestBuilder().id("error").state(ERROR.code()).build());
+            getStore().save(createHolderRequestBuilder().id("other-issuer").issuerDid("did:web:other").build());
+            getStore().save(createHolderRequestBuilder().id("other-participant").participantContextId("other-participant").build());
+
+            var query = QuerySpec.Builder.newInstance()
+                    .filter(new Criterion("participantContextId", "=", "test-participant"))
+                    .filter(new Criterion("issuerDid", "=", "did:web:testissuer"))
+                    .filter(new Criterion("state", "in", List.of(CREATED.code(), REQUESTING.code(), REQUESTED.code())))
+                    .build();
+
+            var result = getStore().query(query);
+            assertThat(result).extracting(HolderCredentialRequest::getId).containsExactlyInAnyOrder("created", "requesting", "requested");
         }
 
         @Test

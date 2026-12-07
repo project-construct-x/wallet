@@ -24,7 +24,6 @@ dependencies {
     api(project(":spi:issuerservice:issuerservice-holder-spi"))
     implementation(project(":extensions:api:issuer-admin-api:issuer-admin-api-configuration"))
     implementation(project(":protocols:dcp:dcp-transform-lib"))
-    implementation(libs.edc.spi.web)
     implementation(libs.jakarta.rsApi)
     implementation(libs.jakarta.annotation)
 
@@ -36,6 +35,6 @@ dependencies {
 
 edcBuild {
     swagger {
-        apiGroup.set("issuer-admin-api")
+        apiGroup("issuer-admin-api")
     }
 }

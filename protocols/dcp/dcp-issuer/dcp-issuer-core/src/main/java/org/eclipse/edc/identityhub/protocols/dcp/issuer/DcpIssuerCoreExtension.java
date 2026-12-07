@@ -9,20 +9,24 @@
  *
  *  Contributors:
  *       Cofinity-X - initial API and implementation
+ *       Metaform Systems Inc. - status list managers per status list type
+ *       Metaform Systems Inc. - multiple DCP profiles per issuer
  *
  */
 
 package org.eclipse.edc.identityhub.protocols.dcp.issuer;
 
-import org.eclipse.edc.http.spi.EdcHttpClient;
+import okhttp3.OkHttpClient;
 import org.eclipse.edc.iam.decentralizedclaims.spi.CredentialServiceUrlResolver;
 import org.eclipse.edc.iam.did.spi.resolution.DidPublicKeyResolver;
 import org.eclipse.edc.iam.did.spi.resolution.DidResolverRegistry;
 import org.eclipse.edc.identityhub.protocols.dcp.issuer.spi.DcpIssuerMetadataService;
+import org.eclipse.edc.identityhub.protocols.dcp.issuer.spi.DcpIssuerProfiles;
 import org.eclipse.edc.identityhub.protocols.dcp.issuer.spi.DcpIssuerService;
 import org.eclipse.edc.identityhub.protocols.dcp.spi.DcpHolderTokenVerifier;
-import org.eclipse.edc.identityhub.protocols.dcp.spi.DcpProfileRegistry;
 import org.eclipse.edc.identityhub.spi.authentication.ParticipantSecureTokenService;
+import org.eclipse.edc.identityhub.statemachine.IdentityHubStateMachineConfiguration;
+import org.eclipse.edc.identityhub.verification.RequiredJtiValidationRule;
 import org.eclipse.edc.issuerservice.spi.holder.store.HolderStore;
 import org.eclipse.edc.issuerservice.spi.issuance.attestation.AttestationPipeline;
 import org.eclipse.edc.issuerservice.spi.issuance.credentialdefinition.CredentialDefinitionService;
@@ -32,18 +36,19 @@ import org.eclipse.edc.issuerservice.spi.issuance.process.store.IssuanceProcessS
 import org.eclipse.edc.issuerservice.spi.issuance.rule.CredentialRuleDefinitionEvaluator;
 import org.eclipse.edc.jwt.validation.jti.JtiValidationStore;
 import org.eclipse.edc.participantcontext.spi.store.ParticipantContextStore;
+import org.eclipse.edc.runtime.metamodel.annotation.Configuration;
 import org.eclipse.edc.runtime.metamodel.annotation.Extension;
 import org.eclipse.edc.runtime.metamodel.annotation.Inject;
 import org.eclipse.edc.runtime.metamodel.annotation.Provider;
 import org.eclipse.edc.runtime.metamodel.annotation.Setting;
 import org.eclipse.edc.spi.EdcException;
 import org.eclipse.edc.spi.monitor.Monitor;
+import org.eclipse.edc.spi.security.Vault;
 import org.eclipse.edc.spi.system.ServiceExtension;
 import org.eclipse.edc.spi.system.ServiceExtensionContext;
 import org.eclipse.edc.spi.telemetry.Telemetry;
 import org.eclipse.edc.spi.types.TypeManager;
 import org.eclipse.edc.token.rules.ExpirationIssuedAtValidationRule;
-import org.eclipse.edc.token.rules.JtiValidationRule;
 import org.eclipse.edc.token.rules.NotBeforeValidationRule;
 import org.eclipse.edc.token.spi.TokenValidationRulesRegistry;
 import org.eclipse.edc.token.spi.TokenValidationService;
@@ -56,6 +61,11 @@ import static org.eclipse.edc.spi.constants.CoreConstants.JSON_LD;
 import static org.eclipse.edc.spi.result.Result.failure;
 import static org.eclipse.edc.spi.result.Result.success;
 
+/**
+ * Provides the Issuer-side DCP services: {@link DcpIssuerService}, {@link DcpIssuerMetadataService},
+ * {@link DcpHolderTokenVerifier}, {@link CredentialStorageClient} and {@link CredentialServiceUrlResolver}. Registers the validation rules for the Self-Issued ID tokens of Holders under
+ * {@link #DCP_ISSUER_SELF_ISSUED_TOKEN_CONTEXT}.
+ */
 @Extension("DCP Issuer Core Extension")
 public class DcpIssuerCoreExtension implements ServiceExtension {
 
@@ -97,11 +107,17 @@ public class DcpIssuerCoreExtension implements ServiceExtension {
     private Clock clock;
 
     @Inject
-    private EdcHttpClient httpClient;
+    private OkHttpClient okHttpClient;
+
+    // the credentials are delivered by the state machine of the issuance processes, while it holds their lease
+    @Configuration(context = "edc.issuer.issuance")
+    private IdentityHubStateMachineConfiguration stateMachineConfiguration;
 
     @Inject
     private ParticipantSecureTokenService secureTokenService;
 
+    @Inject
+    private Vault vault;
     @Inject
     private Monitor monitor;
 
@@ -112,8 +128,8 @@ public class DcpIssuerCoreExtension implements ServiceExtension {
     private DidResolverRegistry didResolverRegistry;
 
     @Inject
-    private DcpProfileRegistry profileRegistry;
-    @Setting(description = "Activates the JTI check: access tokens can only be used once to guard against replay attacks", defaultValue = "false", key = ACCESSTOKEN_JTI_VALIDATION_ACTIVATE)
+    private DcpIssuerProfiles issuerProfiles;
+    @Setting(description = "Activates the JTI check: access tokens can only be used once to guard against replay attacks", defaultValue = "true", key = ACCESSTOKEN_JTI_VALIDATION_ACTIVATE)
     private boolean activateJtiCheck;
     @Inject(required = false)
     private JtiValidationStore jtiValidationStore;
@@ -134,14 +150,14 @@ public class DcpIssuerCoreExtension implements ServiceExtension {
             if (jtiValidationStore == null) {
                 throw new EdcException("JTI validation is activated ('%s') but no JtiValidationStore is provided.".formatted(ACCESSTOKEN_JTI_VALIDATION_ACTIVATE));
             }
-            rulesRegistry.addRule(DCP_ISSUER_SELF_ISSUED_TOKEN_CONTEXT, new JtiValidationRule(jtiValidationStore, context.getMonitor()));
+            rulesRegistry.addRule(DCP_ISSUER_SELF_ISSUED_TOKEN_CONTEXT, new RequiredJtiValidationRule(jtiValidationStore, context.getMonitor()));
         }
 
     }
 
     @Provider
     public DcpIssuerService createIssuerService() {
-        return new DcpIssuerServiceImpl(transactionContext, credentialDefinitionService, issuanceProcessStore, attestationPipeline, credentialRuleDefinitionEvaluator, profileRegistry, telemetry, issuanceObservable);
+        return new DcpIssuerServiceImpl(transactionContext, credentialDefinitionService, issuanceProcessStore, attestationPipeline, credentialRuleDefinitionEvaluator, issuerProfiles, telemetry, issuanceObservable, vault);
     }
 
     @Provider
@@ -151,12 +167,12 @@ public class DcpIssuerCoreExtension implements ServiceExtension {
 
     @Provider
     public CredentialStorageClient createCredentialStorageClient() {
-        return new DcpCredentialStorageClient(httpClient, participantContextStore, holderStore, credentialServiceUrlResolver(), secureTokenService, monitor, typeManager, JSON_LD);
+        return new DcpCredentialStorageClient(stateMachineConfiguration.createNoRetryClient(okHttpClient, monitor), participantContextStore, holderStore, credentialServiceUrlResolver(), secureTokenService, vault, monitor, typeManager, JSON_LD);
     }
 
     @Provider
     public DcpIssuerMetadataService createIssuerMetadataService() {
-        return new DcpIssuerMetadataServiceImpl(credentialDefinitionService, profileRegistry);
+        return new DcpIssuerMetadataServiceImpl(credentialDefinitionService, issuerProfiles);
     }
 
     // TODO: refactor to use upstream DidCredentialServiceUrlResolver

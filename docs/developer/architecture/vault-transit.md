@@ -7,23 +7,22 @@ weight: 10
 ---
 
 <!-- TOC -->
-
-- [Overview](#overview)
-- [Why Use the Transit Engine?](#why-use-the-transit-engine)
-- [How It Works](#how-it-works)
-  - [Key Generation](#key-generation)
-  - [Signing Flow](#signing-flow)
-  - [Key Rotation](#key-rotation)
-  - [Key Revocation](#key-revocation)
-- [Adding the Extension](#adding-the-extension)
-- [Vault Setup and Bootstrap](#vault-setup-and-bootstrap)
-  - [Enabling the Transit Engine](#enabling-the-transit-engine)
-  - [Vault Policies](#vault-policies)
-  - [Key Naming Convention](#key-naming-convention)
-- [Configuration](#configuration)
-- [Creating Key Pairs via the Identity API](#creating-key-pairs-via-the-identity-api)
-- [Constraints and Limitations](#constraints-and-limitations)
-- [Reference Implementation](#reference-implementation)
+    * [Overview](#overview)
+    * [Why Use the Transit Engine?](#why-use-the-transit-engine)
+    * [How It Works](#how-it-works)
+        * [Key Generation](#key-generation)
+        * [Signing Flow](#signing-flow)
+        * [Key Rotation](#key-rotation)
+        * [Key Revocation](#key-revocation)
+    * [Adding the Extension](#adding-the-extension)
+    * [Vault Setup and Bootstrap](#vault-setup-and-bootstrap)
+        * [Enabling the Transit Engine](#enabling-the-transit-engine)
+        * [Vault Policies](#vault-policies)
+        * [Key Naming Convention](#key-naming-convention)
+    * [Configuration](#configuration)
+    * [Creating Key Pairs via the Identity API](#creating-key-pairs-via-the-identity-api)
+    * [Constraints and Limitations](#constraints-and-limitations)
+    * [Reference Implementation](#reference-implementation)
 <!-- TOC -->
 
 ## Overview
@@ -61,7 +60,8 @@ and verification without additional Vault calls.
 
 The key name is derived from the participant context ID and the key alias, following the convention `participant_<participantContextId>_<privateKeyAlias>` (see below). This allows multiple participants to safely use the same Vault instance without key name collisions.
 
-NB: the `privateKeyAlias` must only contain alphanumeric characters, dashes, or underscores.
+NB: the `privateKeyAlias` must only contain alphanumeric characters or dashes. An alias that contains an underscore is
+rejected with a `400 Bad Request` error, because the underscore separates the segments of the key name.
 
 Supported key types are: `ed25519` (default), `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521`, `rsa-2048`, `rsa-3072`,
 `rsa-4096`.
@@ -99,6 +99,11 @@ Revoking a key pair performs a two-step operation against Vault:
 
 This effectively invalidates all signatures produced by any previous version of the key, which is the desired behaviour when a key is considered compromised.
 
+In both cases, a new `KeyPairResource` for the latest key version replaces the old one. It is announced as activated, so
+that it replaces the old key in the DID document. Vault cannot undo a rotation, so the rotation happens before the
+`KeyPairResource`s are written. If writing them fails, an error is logged: the `KeyPairResource`s then lag behind Vault,
+and signatures fail verification until they are reconciled manually.
+
 ## Adding the Extension
 
 Add the following runtime dependencies to your Identity Hub launcher:
@@ -126,6 +131,10 @@ The Transit extension registers two `ServiceExtension` implementations:
 
 Because `TransitKeyPairServiceExtension` replaces the default `KeyPairService`, the `KeyPairServiceImpl` is provided as `@Provider(isDefault=true)` so that the `TransitKeyPairService` takes precedence.
 
+Both extensions are bound to the feature `edc.feature.keypairs=transit`. Having the module on the classpath is not
+enough: they are only loaded if the feature is selected, see [Configuration](#configuration). Without it, Identity Hub
+uses the default key pair service.
+
 ## Vault Setup and Bootstrap
 
 ### Enabling the Transit Engine
@@ -141,20 +150,26 @@ vault secrets enable transit
 Each Identity Hub instance (or its Kubernetes service account) requires a Vault policy that grants access to the Transit paths it will use. Because key names are prefixed with the participant context ID (see below), the policy can scope permissions tightly:
 
 ```hcl
-# Allow managing keys for participants belonging to this IdentityHub. Each participant only has access to # their own keys due to the participant_<participant-id> prefix.
-path "transit/keys/participant_<participant-id>*" {
+# Allow managing keys for participants belonging to this IdentityHub. Each participant only has access to
+# their own keys due to the participant_<participant-id>_ prefix.
+path "transit/keys/participant_<participant-id>_*" {
   capabilities = ["read", "create", "update", "delete", "list"]
 }
 
-path "transit/sign/participant_<participant-id>*" {
+path "transit/sign/participant_<participant-id>_*" {
   capabilities = ["create", "update"]
 }
 
-# add this if verifying signatures via Vault as well, otherwise verification can be done locally with the # public key
-path "transit/verify/participant_<participant-id>*" {
+# add this if verifying signatures via Vault as well, otherwise verification can be done locally with the
+# public key
+path "transit/verify/participant_<participant-id>_*" {
   capabilities = ["create", "update"]
 }
 ```
+
+The trailing separator matters: without it, the policy of participant `alice` would also match the keys of participant
+`alice-2`. The policy only isolates participants whose IDs do not contain an underscore, since the keys of participant
+`alice_b` also start with `participant_alice_`.
 
 For Kubernetes-based deployments, Vault's Kubernetes auth method can be used to bind this policy to the service account running Identity Hub. The [JAD reference project](#reference-implementation) demonstrates this setup in
 detail.
@@ -172,12 +187,23 @@ For example, a participant context with ID `alice` and a key alias of `signing-k
 
 This prefix-based convention makes it straightforward to write narrow Vault policies and to identify keys by their owning participant context.
 
-Note that the `privateKeyAlias` must only contain alphanumeric characters, dashes, or underscores to ensure valid Vault key names.
+Note that the `privateKeyAlias` must only contain alphanumeric characters or dashes to ensure valid and unambiguous
+Vault key names. Identity Hub always requests the Vault token for the participant context that owns a key pair, it
+never derives the participant context from the key name.
 
 ## Configuration
 
-The Transit extension uses the same configuration properties as the base HashiCorp Vault integration. No additional
-properties are required.
+The Transit extension and the HashiCorp Vault integration are selected through two independent features. The Transit
+extension authenticates through the HashiCorp Vault integration, so both features have to be selected. Selecting only
+`edc.feature.vault=hashicorp` uses HashiCorp Vault as a key-value store and keeps the default key pair service.
+
+| Property                | Description                                         | Value       |
+| ----------------------- | --------------------------------------------------- | ----------- |
+| `edc.feature.keypairs`  | Selects the Transit key pair service                | `transit`   |
+| `edc.feature.vault`     | Selects the HashiCorp Vault integration (required)  | `hashicorp` |
+
+Apart from that, the Transit extension uses the same configuration properties as the base HashiCorp Vault integration.
+No additional properties are required.
 
 | Property                    | Description                         | Example                   |
 | --------------------------- | ----------------------------------- | ------------------------- |
@@ -193,7 +219,7 @@ passed through the `keyGeneratorParams` map in the `KeyDescriptor`:
 
 ```json
 {
-  "keyId": "my-signing-key",
+  "keyId": "did:web:example.com:participant#my-signing-key",
   "active": true,
   "keyGeneratorParams": {
     "type": "ed25519"

@@ -15,8 +15,11 @@
 package org.eclipse.edc.issuerservice.spi.issuance.events;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 
+/**
+ * Published when a credential request was rejected. No issuance process is created for a rejected request.
+ */
 public class IssuanceRejected extends IssuanceEvent {
     private String reason;
 

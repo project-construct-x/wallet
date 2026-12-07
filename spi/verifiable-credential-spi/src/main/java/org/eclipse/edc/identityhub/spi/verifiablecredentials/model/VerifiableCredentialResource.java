@@ -33,6 +33,53 @@ import static org.eclipse.edc.identityhub.spi.verifiablecredentials.model.VcStat
  * specifically the issuance and re-issuance policies as well as a representation of the VC
  */
 public class VerifiableCredentialResource extends IdentityResource {
+
+    /**
+     * Metadata key holding the ID of the {@code CredentialObject} this credential was requested with. Links a stored
+     * credential back to the Issuer's credential offering, e.g. for automatic re-issuance.
+     */
+    public static final String METADATA_CREDENTIAL_OBJECT_ID = "credentialObjectId";
+
+    /**
+     * Metadata key holding the ID of the credential that superseded this one. Set when a re-issued credential is delivered,
+     * marking this resource as permanently out of use regardless of its own validity dates.
+     */
+    public static final String METADATA_SUPERSEDED_BY = "supersededBy";
+
+    /**
+     * Metadata key holding the ID of the {@code HolderCredentialRequest} that is currently renewing this credential.
+     * Links a credential parked in {@link VcStatus#REQUESTED} to the request it waits for, so that a renewal which never
+     * completes can be told apart from one that is still under way.
+     */
+    public static final String METADATA_RENEWAL_REQUEST_ID = "renewalRequestId";
+
+    /**
+     * Metadata key holding why the last renewal of this credential did not complete. Set when a renewal request ends
+     * without delivering a replacement, and cleared when a new renewal is started.
+     */
+    public static final String METADATA_RENEWAL_ERROR = "renewalError";
+
+    /**
+     * Metadata key holding how many renewals of this credential in a row ended without delivering a replacement. Each
+     * one doubles the time until the next renewal is started, c.f. {@link #METADATA_RENEWAL_NOT_BEFORE}. Cleared when a
+     * renewal request is fulfilled.
+     */
+    public static final String METADATA_RENEWAL_FAILURES = "renewalFailures";
+
+    /**
+     * Metadata key holding the earliest time, in milliseconds since the epoch, at which the next renewal of this
+     * credential may be started, after the last one ended without delivering a replacement. Cleared when a renewal
+     * request is fulfilled.
+     */
+    public static final String METADATA_RENEWAL_NOT_BEFORE = "renewalNotBefore";
+
+    /**
+     * Metadata key holding the ID of the issuance process that issued this credential. Set on the Issuer's
+     * {@link CredentialUsage#IssuanceTracking} record, which is stored before the credential is delivered, so that a
+     * delivery that has to be repeated delivers the same credential again instead of a new one.
+     */
+    public static final String METADATA_ISSUANCE_PROCESS_ID = "issuanceProcessId";
+
     private Map<String, Object> metadata = new HashMap<>();
     private int state;
     private Instant timeOfLastStatusUpdate;
@@ -86,14 +133,32 @@ public class VerifiableCredentialResource extends IdentityResource {
         return SUSPENDED.code() == state;
     }
 
+    /**
+     * Whether this credential was replaced by a re-issued one. A superseded credential must no longer be used in DCP
+     * interactions, no matter what its own validity dates say.
+     */
+    @JsonIgnore
+    public boolean isSuperseded() {
+        return metadata != null && metadata.containsKey(METADATA_SUPERSEDED_BY);
+    }
+
+    /**
+     * Sets the state to {@link VcStatus#SUSPENDED}, see {@link #setCredentialStatus}.
+     */
     public void suspend() {
         setCredentialStatus(SUSPENDED);
     }
 
+    /**
+     * Sets the state to {@link VcStatus#EXPIRED}, see {@link #setCredentialStatus}.
+     */
     public void setExpired() {
         setCredentialStatus(EXPIRED);
     }
 
+    /**
+     * Sets the state to {@link VcStatus#REVOKED}, see {@link #setCredentialStatus}.
+     */
     public void revoke() {
         setCredentialStatus(REVOKED);
     }
@@ -107,11 +172,18 @@ public class VerifiableCredentialResource extends IdentityResource {
     }
 
 
+    /**
+     * Sets the state to the given status and records the current system time as the time of the last status update. The
+     * current state is not checked, any status can be set.
+     */
     public void setCredentialStatus(VcStatus status) {
         state = status.code();
         timeOfLastStatusUpdate = Instant.now();
     }
 
+    /**
+     * Returns a builder that wraps this instance, not a copy: everything set on the builder changes this resource.
+     */
     public Builder toBuilder() {
         return new Builder(this);
     }

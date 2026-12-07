@@ -37,10 +37,18 @@ import static java.util.Optional.ofNullable;
 import static org.eclipse.edc.spi.constants.CoreConstants.JSON_LD;
 
 
+/**
+ * Registers the {@link StatusListCredentialController} on the {@code statuslist} web context and provides the
+ * {@link LocalCredentialPublisher} as default {@link StatusListCredentialPublisher}. The base URL of the status list
+ * credentials is {@code edc.statuslist.callback.address} if set, otherwise it is built from the host name and the port
+ * and path of the web context. It is resolved on each use, so the host name only needs to be known when a status list
+ * is served or referenced.
+ */
 @Extension(value = LocalStatusListCredentialPublisherExtension.NAME)
 public class LocalStatusListCredentialPublisherExtension implements ServiceExtension {
     public static final String NAME = "IssuerService Default Services Extension";
     private static final String STATUS_LIST = "statuslist";
+    private static final String CALLBACK_ADDRESS_SETTING = "edc.statuslist.callback.address";
 
     @Inject
     private CredentialStore store;
@@ -63,7 +71,7 @@ public class LocalStatusListCredentialPublisherExtension implements ServiceExten
     @Configuration
     private StatusListCredentialEndpointConfig config;
 
-    @Setting(description = "Configures endpoint for reaching the StatusList API.", key = "edc.statuslist.callback.address", required = false)
+    @Setting(description = "Configures endpoint for reaching the StatusList API.", key = CALLBACK_ADDRESS_SETTING, required = false)
     private String callbackAddress;
 
     @Override
@@ -75,16 +83,26 @@ public class LocalStatusListCredentialPublisherExtension implements ServiceExten
     public void initialize(ServiceExtensionContext context) {
         portMappingRegistry.register(new PortMapping(STATUS_LIST, config.port(), config.path()));
 
-        webServer.registerResource(STATUS_LIST, new StatusListCredentialController(store, monitor, () -> typeManager.getMapper(JSON_LD)));
+        webServer.registerResource(STATUS_LIST, new StatusListCredentialController(store, monitor, () -> typeManager.getMapper(JSON_LD), this::baseUrl));
+
+        // holders fetch the status lists from this address to check the status of their credentials. Over plain HTTP,
+        // anybody on the path can replace a status list
+        if (callbackAddress == null) {
+            monitor.warning("Status list credentials are published at 'http://<host name>:%s%s', which does not use https. Set '%s' to an https address."
+                    .formatted(config.port(), config.path(), CALLBACK_ADDRESS_SETTING));
+        } else if (!callbackAddress.startsWith("https://")) {
+            monitor.warning("Status list credentials are published at '%s', which does not use https. Set '%s' to an https address."
+                    .formatted(callbackAddress, CALLBACK_ADDRESS_SETTING));
+        }
     }
 
     @Provider(isDefault = true)
     public StatusListCredentialPublisher createInMemoryStatusListCredentialPublisher() {
-        return new LocalCredentialPublisher(baseUrl());
+        return new LocalCredentialPublisher(this::baseUrl);
     }
 
     private @NotNull String baseUrl() {
-        return ofNullable(callbackAddress).orElse("http://%s:%s%s".formatted(hostname.get(), config.port(), config.path()));
+        return ofNullable(callbackAddress).orElseGet(() -> "http://%s:%s%s".formatted(hostname.get(), config.port(), config.path()));
     }
 
     @Settings

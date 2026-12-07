@@ -28,6 +28,7 @@ import org.eclipse.edc.identityhub.spi.participantcontext.model.KeyDescriptor;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.ParticipantManifest;
 import org.eclipse.edc.junit.annotations.ApiTest;
 import org.eclipse.edc.participantcontext.spi.types.ParticipantContextState;
+import org.eclipse.edc.spi.query.SortOrder;
 import org.eclipse.edc.spi.result.ServiceResult;
 import org.eclipse.edc.validator.spi.ValidationResult;
 import org.eclipse.edc.web.jersey.testfixtures.RestControllerTestBase;
@@ -119,6 +120,27 @@ class IdentityHubParticipantContextApiControllerTest extends RestControllerTestB
     }
 
     @Test
+    void regenerateStsClientSecret() {
+        when(participantContextServiceMock.regenerateStsClientSecret(any())).thenReturn(ServiceResult.success("new-client-secret"));
+        baseRequest()
+                .post("/%s/sts/secret".formatted(PARTICIPANT_ID))
+                .then()
+                .statusCode(200)
+                .body(equalTo("new-client-secret"));
+        verify(participantContextServiceMock).regenerateStsClientSecret(PARTICIPANT_ID);
+    }
+
+    @Test
+    void regenerateStsClientSecret_notFound() {
+        when(participantContextServiceMock.regenerateStsClientSecret(any())).thenReturn(ServiceResult.notFound("foo-bar"));
+        baseRequest()
+                .post("/%s/sts/secret".formatted(PARTICIPANT_ID))
+                .then()
+                .statusCode(404);
+        verify(participantContextServiceMock).regenerateStsClientSecret(PARTICIPANT_ID);
+    }
+
+    @Test
     void activateParticipant() {
         when(participantContextServiceMock.updateParticipant(any(), any())).thenReturn(ServiceResult.success());
         baseRequest()
@@ -146,6 +168,17 @@ class IdentityHubParticipantContextApiControllerTest extends RestControllerTestB
                 .then()
                 .statusCode(204);
         verify(participantContextServiceMock).deleteParticipantContext(PARTICIPANT_ID);
+    }
+
+    @Test
+    void delete_notAuthorized() {
+        when(authService.authorize(any(), anyString(), anyString(), any())).thenReturn(ServiceResult.unauthorized("test message"));
+        baseRequest()
+                .delete("/%s".formatted(PARTICIPANT_ID))
+                .then()
+                .statusCode(403);
+        verify(authService).authorize(any(), eq(PARTICIPANT_ID), eq(PARTICIPANT_ID), eq(IdentityHubParticipantContext.class));
+        verifyNoInteractions(participantContextServiceMock);
     }
 
     @Test
@@ -204,7 +237,7 @@ class IdentityHubParticipantContextApiControllerTest extends RestControllerTestB
 
         assertThat(participantContexts).usingRecursiveFieldByFieldElementComparator()
                 .containsExactlyInAnyOrderElementsOf(list);
-        verify(participantContextServiceMock).query(any());
+        verify(participantContextServiceMock).query(argThat(q -> "createdAt".equals(q.getSortField()) && q.getSortOrder() == SortOrder.ASC));
     }
 
     @Override
@@ -225,7 +258,7 @@ class IdentityHubParticipantContextApiControllerTest extends RestControllerTestB
     private RequestSpecification baseRequest() {
         return given()
                 .contentType("application/json")
-                .baseUri("http://localhost:" + port + Versions.UNSTABLE + "/participants")
+                .baseUri("http://localhost:" + port + Versions.STABLE + "/participants")
                 .when();
     }
 

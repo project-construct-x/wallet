@@ -15,9 +15,12 @@
 package org.eclipse.edc.identityhub.spi.verifiablecredentials.events;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
+import tools.jackson.databind.annotation.JsonDeserialize;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 
+/**
+ * Event that signals that a credential offer was received from an issuer and stored.
+ */
 @JsonDeserialize(builder = CredentialOfferReceived.Builder.class)
 public class CredentialOfferReceived extends CredentialOfferEvent {
     @Override

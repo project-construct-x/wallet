@@ -37,6 +37,7 @@ dependencies {
 
     runtimeOnly(project(":extensions:super-user-seed-extension"))
     runtimeOnly(project(":extensions:con-x:dev-attestation"))
+    runtimeOnly(project(":extensions:con-x:oid4vp"))
 
 
     // Hotfix version overrides

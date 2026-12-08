@@ -43,7 +43,7 @@ helm install wallet . -f my-override-values.yaml
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `wallet.image.repository` | string | `ghcr.io/project-construct-x/wallet` | Container image repository. |
-| `wallet.image.tag` | string | `0.17.0-1` | Image tag. Defaults to `chart.appVersion` if left empty. |
+| `wallet.image.tag` | string | `0.18.2-1@sha256:cc1c34c3ad60ac11cc44fdc01935ac87ff709192abcdefacc096ca33f5d7f594` | Image tag (digest-pinned). Defaults to `chart.appVersion` if left empty. |
 | `wallet.image.pullPolicy` | string | `IfNotPresent` | Kubernetes image pull policy. |
 | `wallet.initContainers` | list | `[]` | Additional init containers run before the wallet starts. |
 | `wallet.podLabels` | object | `{}` | Extra labels applied to the wallet pod. |

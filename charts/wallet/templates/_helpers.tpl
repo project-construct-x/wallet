@@ -24,6 +24,19 @@ If release name contains chart name it will be used as a full name.
 {{- end }}
 
 {{/*
+Resolve the public hostname of the wallet.
+An explicit wallet.hostname wins; otherwise it is derived from the release name
+(which ArgoCD sets to the Application name) and wallet.baseDomain.
+*/}}
+{{- define "wallet.hostname" -}}
+{{- if .Values.wallet.hostname -}}
+{{- .Values.wallet.hostname -}}
+{{- else -}}
+{{- printf "%s.%s" .Release.Name (.Values.wallet.baseDomain | default "services.construct-x.net") -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Create chart name and version as used by the chart label.
 */}}
 {{- define "wallet.chart" -}}

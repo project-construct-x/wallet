@@ -26,8 +26,12 @@
 
 {{- range .Values.wallet.ingresses }}
 {{- if and .enabled .endpoints }}
-{{- $controlIngressName := printf "%s-%s" $fullName .hostname }}
+{{- $hostname := .hostname | default (include "wallet.hostname" $) }}
+{{- $controlIngressName := printf "%s-%s" $fullName $hostname }}
 {{- $annotations := .annotations | default dict }}
+{{- if hasKey $annotations "external-dns.alpha.kubernetes.io/hostname" }}
+{{- $_ := set $annotations "external-dns.alpha.kubernetes.io/hostname" $hostname }}
+{{- end }}
 
 {{- if semverCompare ">=1.19-0" $gitVersion }}
 apiVersion: networking.k8s.io/v1
@@ -63,11 +67,11 @@ spec:
   {{- if and .className (semverCompare ">=1.18-0" $gitVersion) }}
   ingressClassName: {{ .className }}
   {{- end }}
-  {{- if .hostname }}
+  {{- if $hostname }}
   {{- if .tls.enabled }}
   tls:
     - hosts:
-        - {{ .hostname }}
+        - {{ $hostname }}
       {{- if .tls.secretName }}
       secretName: {{ .tls.secretName }}
       {{- else }}
@@ -75,7 +79,7 @@ spec:
       {{- end }}
   {{- end }}
   rules:
-    - host: {{ .hostname }}
+    - host: {{ $hostname }}
       http:
         paths:
           {{- $ingressEdcEndpoints := .endpoints }}

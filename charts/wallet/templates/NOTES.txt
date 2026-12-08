@@ -18,12 +18,13 @@
     {{- $ingressShown = true }}
     {{- $proto := "http" }}
     {{- if .tls.enabled }}{{ $proto = "https" }}{{ end }}
+    {{- $hostname := .hostname | default (include "wallet.hostname" $) }}
 
-  Ingress on {{ .hostname }} (className: {{ .className | default "default" }})
+  Ingress on {{ $hostname }} (className: {{ .className | default "default" }})
     {{- range .endpoints }}
       {{- $ep := index $.Values.wallet.endpoints . }}
       {{- if $ep }}
-    {{ printf "%-15s" . }} {{ $proto }}://{{ index $.Values.wallet.ingresses 0 "hostname" }}{{ $ep.path }}
+    {{ printf "%-15s" . }} {{ $proto }}://{{ $hostname }}{{ $ep.path }}
       {{- end }}
     {{- end }}
   {{- end }}

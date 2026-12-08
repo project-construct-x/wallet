@@ -21,7 +21,7 @@
 
 # this configmap contains all application configuration that is required by the wallet runtime.
 
-{{ $fullName := .Values.fullnameOverride -}}
+{{ $fullName := include "wallet.fullname" . -}}
 {{- $iam := index .Values "wallet" "iam" | default dict }}
 {{- $issuer := index .Values "wallet" "issuer" | default dict }}
 apiVersion: v1
@@ -35,7 +35,7 @@ data:
   #######
   # API #
   #######
-  EDC_HOSTNAME: {{ .Values.wallet.hostname | quote }}
+  EDC_HOSTNAME: {{ include "wallet.hostname" . | quote }}
   WEB_HTTP_PORT: {{ .Values.wallet.endpoints.default.port | quote }}
   WEB_HTTP_PATH: {{ .Values.wallet.endpoints.default.path | quote }}
   WEB_HTTP_IDENTITY_PORT: {{ .Values.wallet.endpoints.identity.port | quote }}

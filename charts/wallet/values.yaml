@@ -32,9 +32,10 @@ install:
   postgresql: true
   vault: true
 
-# This is to override the chart name.
-fullnameOverride: "wallet"
-nameOverride: "wallet"
+# Override the generated resource names. Leave empty to derive all resource
+# names from the release name (which ArgoCD sets to the Application name).
+fullnameOverride: ""
+nameOverride: ""
 
 # This is for the secrets for pulling an image from a private repository more information can be found here: https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/
 imagePullSecrets: []
@@ -72,7 +73,10 @@ wallet:
     suspendOnStart: false
 
   # Public hostname of the wallet. Used to construct did:web URLs and ingress routing.
-  hostname: "wallet.services.construct-x.net"
+  # Leave empty to derive it as "<release-name>.<baseDomain>" (release name = ArgoCD app name).
+  hostname: ""
+  # Base domain appended to the release name when wallet.hostname is empty.
+  baseDomain: "services.construct-x.net"
 
   # Super-user participant seeded on first startup by the super-user-seed-extension.
   # The api key is stored in Vault under the alias derived from the participant id.
@@ -188,12 +192,13 @@ wallet:
   ingresses:
     ## Public / Internet facing Ingress for the Presentation API
     - enabled: true
-      # -- The hostname to be used to precisely map incoming traffic onto the underlying network service
-      hostname: "wallet.services.construct-x.net"
-      # -- Additional ingress annotations to add
+      # -- Hostname for this ingress. Leave empty to derive it from the release name (see wallet.hostname).
+      hostname: ""
+      # -- Additional ingress annotations to add.
+      # external-dns.alpha.kubernetes.io/hostname is auto-populated with the resolved hostname when present.
       annotations:
         cert-manager.io/cluster-issuer: letsencrypt-serv
-        external-dns.alpha.kubernetes.io/hostname: "wallet.services.construct-x.net"
+        external-dns.alpha.kubernetes.io/hostname: ""
         external-dns.alpha.kubernetes.io/ttl: "300"
       # -- EDC endpoints exposed by this ingress resource
       endpoints:
@@ -216,8 +221,8 @@ wallet:
         clusterIssuer: "letsencrypt-serv"
     ## Ingress for the Identity API, should not be internet facing
     - enabled: false
-      # -- The hostname to be used to precisely map incoming traffic onto the underlying network service
-      hostname: "wallet.services.construct-x.net"
+      # -- Hostname for this ingress. Leave empty to derive it from the release name (see wallet.hostname).
+      hostname: ""
       # -- Additional ingress annotations to add
       annotations: {}
       # -- EDC endpoints exposed by this ingress resource

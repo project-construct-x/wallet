@@ -18,7 +18,7 @@
 #################################################################################
 
 {{ if .Values.vault.hashicorp.init.enabled -}}
-{{- $fullName := .Values.fullnameOverride -}}
+{{- $fullName := include "wallet.fullname" . -}}
 apiVersion: batch/v1
 kind: Job
 metadata:

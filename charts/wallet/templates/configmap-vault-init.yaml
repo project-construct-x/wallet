@@ -20,7 +20,7 @@
 # this configmap contains the initialization script to generate and store aes and rsa keys into the vault.
 
 {{ if .Values.vault.hashicorp.init.enabled }}
-{{- $fullName := .Values.fullnameOverride -}}
+{{- $fullName := include "wallet.fullname" . -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

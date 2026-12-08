@@ -21,7 +21,7 @@
 
 # this configmap contains all database configuration that is required by the wallet runtime.
 
-{{ $fullName := .Values.fullnameOverride -}}
+{{ $fullName := include "wallet.fullname" . -}}
 {{- $postgresql := index .Values "postgresql" | default dict }}
 apiVersion: v1
 kind: ConfigMap

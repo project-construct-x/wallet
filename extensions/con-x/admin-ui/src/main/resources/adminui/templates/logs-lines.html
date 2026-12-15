@@ -1,0 +1,32 @@
+<!--/* Partial for the log page: the table (swapped into #log-table) and the poller (out of band when polled). */-->
+<th:block th:fragment="table">
+    <p class="small muted log-status">
+        <span th:if="${live}" class="badge state-active" th:text="'live, alle ' + ${pollSeconds} + ' s'">live</span>
+        <span th:unless="${live}" class="badge">angehalten</span>
+        <span th:text="${#lists.size(entries)} + ' Einträge angezeigt (neueste oben, höchstens ' + ${rows} + '), ' + ${size} + ' im Puffer'
+                + (${dropped} > 0 ? ', ' + ${dropped} + ' ältere verworfen' : '')">0 Einträge</span>
+    </p>
+    <p th:if="${#lists.isEmpty(entries)}" class="muted">Keine passenden Einträge.</p>
+    <table th:unless="${#lists.isEmpty(entries)}" class="log">
+        <thead><tr><th>Zeit (UTC)</th><th>Level</th><th>Meldung</th></tr></thead>
+        <tbody>
+        <tr th:each="e : ${entries}" th:class="'log-' + ${#strings.toLowerCase(e.level().name())}">
+            <td class="small mono nowrap" th:text="${fmt.logTime(e.time())}" th:title="${fmt.instant(e.time())}">12:00:00.000</td>
+            <td><span class="badge" th:classappend="'level-' + ${#strings.toLowerCase(e.level().name())}" th:text="${e.level().name()}">INFO</span></td>
+            <td class="mono small log-message">
+                <span th:text="${e.message()}">Meldung</span>
+                <details th:if="${e.stackTrace() != null}">
+                    <summary>Stacktrace</summary>
+                    <pre class="wrap" th:text="${e.stackTrace()}">trace</pre>
+                </details>
+            </td>
+        </tr>
+        </tbody>
+    </table>
+</th:block>
+<div th:fragment="poller" id="log-poller" th:attr="hx-swap-oob=${oob} ? 'true' : null,
+        hx-get=${live} ? @{/logs/lines(poll=1)} : null,
+        hx-trigger=${live} ? 'every ' + ${pollSeconds} + 's' : null,
+        hx-include=${live} ? '#log-filter' : null,
+        hx-target=${live} ? '#log-table' : null,
+        hx-swap=${live} ? 'innerHTML' : null"></div>

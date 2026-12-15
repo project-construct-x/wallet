@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Dashboard')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <h1>Dashboard</h1>
+    <section class="tiles">
+        <div class="tile" th:each="c : ${dashboard.counts()}">
+            <div class="tile-value" th:text="${c.value}">0</div>
+            <div class="tile-label" th:text="${c.key}">Label</div>
+        </div>
+    </section>
+
+    <h2>Warnungen <span class="muted" th:text="'(' + ${#lists.size(dashboard.warnings())} + ')'">(0)</span></h2>
+    <p th:if="${#lists.isEmpty(dashboard.warnings())}" class="ok">Keine Warnungen.</p>
+    <table th:unless="${#lists.isEmpty(dashboard.warnings())}">
+        <thead><tr><th>Participant (DID)</th><th>Warnung</th><th></th></tr></thead>
+        <tbody>
+        <tr th:each="w : ${dashboard.warnings()}">
+            <td th:with="did=${dashboard.dids().get(w.participant())}"><th:block
+                    th:replace="~{layout :: participant(${did != null ? did : w.participant()}, ${w.participant()}, null)}"></th:block></td>
+            <td th:text="${w.text()}">text</td>
+            <td>
+                <a th:if="${w.area() == 'processes' or w.area() == 'definitions'}"
+                   th:href="@{/issuer(pid=${w.participant()},tab=${w.area()})}">öffnen</a>
+                <a th:unless="${w.area() == 'processes' or w.area() == 'definitions'}"
+                   th:href="@{/participants/view(id=${w.participant()},tab=${w.area()})}">öffnen</a>
+            </td>
+        </tr>
+        </tbody>
+    </table>
+
+    <h2 id="credentials">Gehaltene Credentials aller Participants <span class="muted" th:text="'(' + ${#lists.size(dashboard.credentials())} + ')'">(0)</span></h2>
+    <p th:if="${#lists.isEmpty(dashboard.credentials())}" class="muted">Keine Credentials.</p>
+    <th:block th:unless="${#lists.isEmpty(dashboard.credentials())}"><table th:replace="~{credential-table :: table(${dashboard.credentials()}, null, ${dashboard.dids()})}"></table></th:block>
+</main>
+</body>
+</html>

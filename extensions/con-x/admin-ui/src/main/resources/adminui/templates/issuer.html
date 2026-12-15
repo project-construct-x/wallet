@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Issuer-Aktionen ' + ${pidDid})}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <p class="crumbs"><a th:href="@{/issuer}">Issuer-Aktionen</a> /</p>
+    <div class="title-row">
+        <h1>Issuer-Aktionen von <span class="did" th:text="${pidDid}">did</span></h1>
+        <a class="button" th:href="@{/participants/view(id=${pid})}">Holder-Ansicht</a>
+    </div>
+    <p th:replace="~{layout :: context-id(${pid})}"></p>
+    <p th:replace="~{layout :: governance-hint}"></p>
+
+    <nav class="tabs">
+        <a th:each="t : ${ {'holders','attestations','definitions','processes','credentials','statuslists'} }"
+           th:href="@{/issuer(pid=${pid},tab=${t})}" th:classappend="${t == tab} ? 'active'"
+           th:text="${t == 'holders'} ? 'Holder' : (${t == 'attestations'} ? 'Attestations' : (${t == 'definitions'} ? 'Credential Definitions' : (${t == 'processes'} ? 'Issuance-Prozesse' : (${t == 'credentials'} ? 'Ausgestellte Credentials' : 'Status-Lists'))))">tab</a>
+    </nav>
+
+    <!-- ===== holders ===== -->
+    <section th:if="${tab == 'holders'}">
+        <p><a class="button primary" th:href="@{/issuer/holder(pid=${pid})}">Holder anlegen</a></p>
+        <table>
+            <thead><tr><th>Holder-ID</th><th>DID</th><th>Name</th><th>Properties</th><th>Geändert</th></tr></thead>
+            <tbody>
+            <tr th:each="h : ${holders}">
+                <td><a th:href="@{/issuer/holder(pid=${pid},id=${h.holderId})}" th:text="${h.holderId}">h</a></td>
+                <td class="mono small" th:text="${h.did}">did</td>
+                <td th:text="${h.holderName}">name</td>
+                <td class="small" th:text="${#maps.size(h.properties)} + ' Einträge'">0</td>
+                <td class="small" th:text="${fmt.millis(h.lastModifiedAt)}">t</td>
+            </tr>
+            </tbody>
+        </table>
+    </section>
+
+    <!-- ===== attestations ===== -->
+    <section th:if="${tab == 'attestations'}">
+        <p><a class="button primary" th:href="@{/issuer/attestation(pid=${pid})}">Attestation anlegen</a></p>
+        <table>
+            <thead><tr><th>ID</th><th>Typ</th><th>Verwendet von</th><th></th></tr></thead>
+            <tbody>
+            <tr th:each="a : ${attestations}">
+                <td><a th:href="@{/issuer/attestation(pid=${pid},id=${a.definition().id})}" th:text="${a.definition().id}">id</a></td>
+                <td><span th:text="${a.definition().attestationType}">dev</span>
+                    <span th:if="${a.definition().attestationType == 'dev'}" class="badge warn">nicht für Produktion</span></td>
+                <td class="small">
+                    <a th:each="d, it : ${a.usedBy()}" th:href="@{/issuer/definition(pid=${pid},id=${d})}" th:text="${d} + (${it.last} ? '' : ', ')">def</a>
+                </td>
+                <td>
+                    <form method="post" th:action="@{/issuer/attestation/delete}"
+                          th:attr="hx-confirm=${#lists.isEmpty(a.usedBy()) ? 'Attestation ' + a.definition().id + ' löschen?' : 'Attestation ' + a.definition().id + ' wird noch von ' + #strings.listJoin(a.usedBy(), ', ') + ' verwendet. Ausstellungen schlagen fehl, bis wieder eine Attestation mit dieser ID existiert. Trotzdem löschen?'}">
+                        <input th:replace="~{layout :: csrf}">
+                        <input type="hidden" name="pid" th:value="${pid}">
+                        <input type="hidden" name="id" th:value="${a.definition().id}">
+                        <button type="submit" class="small danger">löschen</button>
+                    </form>
+                </td>
+            </tr>
+            </tbody>
+        </table>
+    </section>
+
+    <!-- ===== credential definitions ===== -->
+    <section th:if="${tab == 'definitions'}">
+        <p><a class="button primary" th:href="@{/issuer/definition(pid=${pid})}">Credential Definition anlegen</a></p>
+        <table>
+            <thead><tr><th>ID</th><th>Typ</th><th>Format</th><th>Attestations</th><th>Gültigkeit</th><th>Hinweise</th><th></th></tr></thead>
+            <tbody>
+            <tr th:each="d : ${definitions}">
+                <td><a th:href="@{/issuer/definition(pid=${pid},id=${d.id})}" th:text="${d.id}">id</a></td>
+                <td th:text="${d.credentialType}">type</td>
+                <td class="small" th:text="${d.format}">f</td>
+                <td class="small" th:text="${fmt.join(d.attestations)}">a</td>
+                <td class="small" th:text="${d.validity} + ' s'">v</td>
+                <td class="small warn-text"><div th:each="w : ${warnings.get(d.id)}" th:text="${w}">w</div></td>
+                <td>
+                    <form method="post" th:action="@{/issuer/definition/delete}" th:attr="hx-confirm=${'Credential Definition ' + d.id + ' löschen?'}">
+                        <input th:replace="~{layout :: csrf}">
+                        <input type="hidden" name="pid" th:value="${pid}">
+                        <input type="hidden" name="id" th:value="${d.id}">
+                        <button type="submit" class="small danger">löschen</button>
+                    </form>
+                </td>
+            </tr>
+            </tbody>
+        </table>
+    </section>
+
+    <!-- ===== processes ===== -->
+    <section th:if="${tab == 'processes'}">
+        <p th:if="${#lists.isEmpty(processes)}" class="muted">Keine Issuance-Prozesse.</p>
+        <table th:unless="${#lists.isEmpty(processes)}">
+            <thead><tr><th>Zeit</th><th>Holder</th><th>Definitions</th><th>Status</th><th>Fehler</th></tr></thead>
+            <tbody>
+            <tr th:each="pr : ${processes}">
+                <td class="small"><a th:href="@{/issuer/process(pid=${pid},id=${pr.id})}" th:text="${fmt.millis(pr.stateTimestamp)}">t</a></td>
+                <td class="mono small" th:text="${pr.holderId}">h</td>
+                <td class="small" th:text="${fmt.join(pr.credentialDefinitions)}">d</td>
+                <td th:insert="~{layout :: state(${pr.stateAsString()})}"></td>
+                <td class="small error-text" th:text="${pr.errorDetail}"></td>
+            </tr>
+            </tbody>
+        </table>
+    </section>
+
+    <!-- ===== issued credentials ===== -->
+    <section th:if="${tab == 'credentials'}">
+        <p class="small muted">Suspend und Resume sind in EDC 0.18 nicht implementiert; nur Revoke (irreversibel) ist möglich.</p>
+        <p th:if="${#lists.isEmpty(credentials)}" class="muted">Keine ausgestellten Credentials.</p>
+        <table th:unless="${#lists.isEmpty(credentials)}">
+            <thead><tr><th>Typ</th><th>Holder</th><th>Status</th><th>Ablauf</th><th>Widerrufbar</th></tr></thead>
+            <tbody>
+            <tr th:each="c : ${credentials}">
+                <td><a th:href="@{/issuer/credential(pid=${pid},id=${c.id()})}" th:text="${fmt.join(c.types())}">t</a></td>
+                <td class="mono small" th:text="${c.resource().holderId}">h</td>
+                <td th:insert="~{layout :: state(${c.state()})}"></td>
+                <td class="small" th:text="${fmt.instant(c.expiration())}">exp</td>
+                <td th:text="${c.revocable()} ? 'ja' : 'nein'">ja</td>
+            </tr>
+            </tbody>
+        </table>
+    </section>
+
+    <!-- ===== status lists ===== -->
+    <section th:if="${tab == 'statuslists'}">
+        <p class="small muted">Construct-X nutzt unsignierte Status-Lists (<code>edc.iam.credential.revocation.mimetype=application/json</code> in den Connectors); ihre Integrität hängt an TLS. Die UI zeigt den Inhalt nur an.</p>
+        <p th:if="${#lists.isEmpty(statusLists)}" class="muted">Noch keine Status-List (entsteht mit dem ersten ausgestellten Credential).</p>
+        <article th:each="s : ${statusLists}" class="card">
+            <h2 class="mono small" th:text="${s.id()}">id</h2>
+            <pre th:text="${fmt.json(s.resource().verifiableCredential.credential())}">{}</pre>
+        </article>
+    </section>
+</main>
+</body>
+</html>

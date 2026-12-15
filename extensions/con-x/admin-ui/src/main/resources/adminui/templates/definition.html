@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Credential Definition')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <p class="crumbs"><a th:href="@{/issuer}">Issuer-Aktionen</a> / <a th:href="@{/issuer(pid=${pid},tab='definitions')}" th:text="${pidDid}">pid</a> /</p>
+    <h1 th:text="${create} ? 'Credential Definition anlegen' : 'Credential Definition ' + ${expectedId}">Definition</h1>
+    <div th:if="${error}" class="flash error" th:text="${error}">Fehler</div>
+    <div th:each="w : ${warnings}" class="flash warn" th:text="${w}">warn</div>
+
+    <form method="post" th:action="@{/issuer/definition}" class="form">
+        <input th:replace="~{layout :: csrf}">
+        <input type="hidden" name="pid" th:value="${pid}">
+        <input type="hidden" name="create" th:value="${create}">
+        <input type="hidden" name="expectedId" th:value="${expectedId}">
+        <input type="hidden" name="mode" th:value="${mode}">
+
+        <!-- ===== form ===== -->
+        <th:block th:if="${mode == 'form'}">
+            <label>ID
+                <input name="id" required th:value="${form.id()}" th:readonly="${!create}" placeholder="membership-credential-def">
+            </label>
+            <label>Credential-Typ
+                <input name="credentialType" required th:value="${form.credentialType()}">
+                <span class="small muted">Wird als <code>type</code> ins Credential geschrieben. Vorgegeben ist der Construct-X-Präfix;
+                    den Namen anhängen, z. B. <code>https://w3id.org/constructx/credentials/v0.1/MembershipCredential</code>.</span>
+            </label>
+            <label>Format
+                <select name="format">
+                    <option th:each="f : ${formats}" th:value="${f}" th:selected="${f == form.format()}"
+                            th:text="${f} + (${supportedFormats.contains(f)} ? '' : ' (nicht unterstützt)')">VC1_0_JWT</option>
+                </select>
+                <span class="small muted">Die IssuerService-Version dieser Wallet (EDC 0.18.2) kann nur
+                    <code>VC1_0_JWT</code> (Status über StatusList2021) und <code>VC2_0_JOSE</code> (Status über BitstringStatusList) ausstellen.
+                    Das Format bestimmt allein die Definition; Holder geben beim Anfordern nur deren ID an.</span>
+            </label>
+            <label>Gültigkeit (Tage)
+                <input name="validityDays" required inputmode="decimal" th:value="${form.validityDays()}" placeholder="180">
+            </label>
+
+            <fieldset>
+                <legend>Attestations</legend>
+                <p th:if="${#lists.isEmpty(attestationOptions)}" class="small warn-text">Dieser Participant hat noch keine Attestations.
+                    <a th:href="@{/issuer/attestation(pid=${pid})}">Attestation anlegen</a></p>
+                <label class="check" th:each="a : ${attestationOptions}">
+                    <input type="checkbox" name="attestations" th:value="${a.id()}" th:checked="${a.checked()}"
+                           th:data-attestation-type="${a.missing()} ? null : ${a.type()}">
+                    <span><span class="mono" th:text="${a.id()}">id</span>
+                        <span class="muted small" th:unless="${a.missing()}" th:text="'(' + ${a.type()} + ')'">(dev)</span>
+                        <span class="error-text small" th:if="${a.missing()}">(existiert nicht mehr)</span></span>
+                </label>
+                <p class="small muted">Liefern die Claims für das Credential. Mehrere sind möglich; mehrere <code>dev</code>-Attestations
+                    überschreiben sich aber gegenseitig.</p>
+            </fieldset>
+
+            <p id="mappings-default" class="small muted" th:hidden="${showMappings}">Mappings: <code>content</code> → <code>credentialSubject</code>
+                (Standard für <code>dev</code>-Attestations) und <code>id</code> → <code>credentialSubject.id</code>, beide ohne Pflicht.
+                Werden zum Bearbeiten eingeblendet, sobald eine Attestation eines anderen Typs ausgewählt ist.</p>
+
+            <fieldset id="mappings" th:hidden="${!showMappings}" th:data-keep="${customMapping} ? 'true' : null">
+                <legend>Mappings</legend>
+                <table class="compact">
+                    <thead><tr><th>Quelle (Claim-Pfad)</th><th>Ziel im Credential</th><th>Pflicht</th></tr></thead>
+                    <tbody>
+                    <tr th:each="m : ${form.mappingRows()}">
+                        <td><input name="mappingInput" th:value="${m.input()}" placeholder="content" aria-label="Quelle"></td>
+                        <td><input name="mappingOutput" th:value="${m.output()}" placeholder="credentialSubject" aria-label="Ziel"></td>
+                        <td>
+                            <select name="mappingRequired" aria-label="Pflicht">
+                                <option value="true" th:selected="${m.required()}">ja</option>
+                                <option value="false" th:selected="${!m.required()}">nein</option>
+                            </select>
+                        </td>
+                    </tr>
+                    </tbody>
+                </table>
+                <p class="small muted">Pfade mit Punkten, z. B. <code>content.level</code> → <code>credentialSubject.level</code>.
+                    <b>dev</b>-Attestations liefern ihre Daten unter <code>content</code> (also <code>content</code> → <code>credentialSubject</code>),
+                    <b>holder</b>-Attestations die <code>properties</code> des Holders direkt (z. B. <code>membership</code> → <code>credentialSubject.membership</code>).
+                    Leere Zeilen werden ignoriert; für mehr Zeilen erst speichern.</p>
+                <p class="small muted"><code>id</code> → <code>credentialSubject.id</code> überträgt die Holder-DID aus der Property <code>id</code>.
+                    Für <code>VC2_0_JOSE</code> ist das bei <code>holder</code>-Attestations nötig: EDC 0.18 schreibt die Holder-DID dort selbst nicht
+                    ins Credential, und die Wallet des Holders lehnt ein Credential ohne <code>credentialSubject.id</code> ab (die Ausstellung bricht
+                    dann bei der Zustellung ab). <code>dev</code>-Attestations setzen die DID selbst unter <code>content.id</code>.</p>
+            </fieldset>
+
+            <details th:open="${form.hasAdvancedContent()}">
+                <summary>Erweitert: Regeln, JSON-Schema, zusätzlicher JSON-LD-Kontext</summary>
+                <div class="form">
+                    <label>Regeln (JSON-Array)
+                        <textarea name="rules" rows="6" class="code" spellcheck="false" th:text="${form.rules()}">[]</textarea>
+                        <span class="small muted">z. B. <code>[{"type": "expression", "configuration": {"claim": "content.isMember", "operator": "EQ", "value": true}}]</code></span>
+                    </label>
+                    <p class="small muted">JSON-Schema oder JSON-Schema-URL ist Pflicht. EDC 0.18.2 speichert es nur und prüft es nicht; <code>{}</code> genügt.</p>
+                    <label>JSON-Schema-URL <input name="jsonSchemaUrl" th:value="${form.jsonSchemaUrl()}"></label>
+                    <label>JSON-Schema
+                        <textarea name="jsonSchema" rows="4" class="code" spellcheck="false" th:text="${form.jsonSchema()}"></textarea>
+                    </label>
+                    <label>Zusätzlicher JSON-LD-Kontext (eine URL pro Zeile)
+                        <textarea name="additionalContext" rows="3" class="code" spellcheck="false" th:text="${form.additionalContext()}"></textarea>
+                    </label>
+                </div>
+            </details>
+        </th:block>
+
+        <!-- ===== JSON editor ===== -->
+        <th:block th:if="${mode == 'json'}">
+            <p class="small muted">Format wie im Body der Issuer Admin API (<code>POST …/credentialdefinitions</code>).
+                <code>validity</code> ist hier in Sekunden anzugeben (ganze Zahl größer 0, z. B. 15552000 = 180 Tage), anders als im Formular.</p>
+            <textarea name="json" rows="28" class="code" spellcheck="false" th:text="${json}">{}</textarea>
+        </th:block>
+
+        <div class="actions">
+            <button type="submit" name="action" value="save" class="primary" th:text="${create} ? 'Anlegen' : 'Speichern'">Speichern</button>
+            <button th:if="${mode == 'form'}" type="submit" name="action" value="json" formnovalidate>Als JSON bearbeiten</button>
+            <button th:if="${mode == 'json'}" type="submit" name="action" value="form" formnovalidate>Im Formular bearbeiten</button>
+            <span class="small muted">Wechseln speichert nicht; die Eingaben bleiben erhalten.</span>
+        </div>
+    </form>
+</main>
+</body>
+</html>

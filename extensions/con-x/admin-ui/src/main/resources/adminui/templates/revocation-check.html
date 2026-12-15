@@ -1,0 +1,28 @@
+<!--/* Revocation check of a held credential (htmx). Variables: participantId, credentialId, check (null before the
+       first check), walletState. Rendered alone as the answer to the check, and included in credential tables and
+       on the credential page (there via th:with around the inclusion). */-->
+<div th:fragment="check" class="revocation-check">
+    <th:block th:if="${check != null}">
+        <th:block th:switch="${check.outcomeName()}">
+            <span th:case="'VALID'" class="badge state-issued">nicht widerrufen</span>
+            <span th:case="'REVOKED'" class="badge state-revoked">widerrufen</span>
+            <span th:case="'SUSPENDED'" class="badge state-suspended">gesperrt</span>
+            <span th:case="'FLAGGED'" class="badge warn">Status gesetzt</span>
+            <span th:case="'NOT_REVOCABLE'" class="badge">nicht widerrufbar</span>
+            <span th:case="*" class="badge state-error">Prüfung fehlgeschlagen</span>
+        </th:block>
+        <span class="small muted" th:text="'geprüft ' + ${fmt.logTime(check.checkedAt())} + ' UTC'">geprüft</span>
+        <div class="small" th:if="${check.detail() != null}" th:text="${check.detail()}">Detail</div>
+        <div class="small muted" th:if="${walletState != null and (check.outcomeName() == 'REVOKED' or check.outcomeName() == 'SUSPENDED') and walletState != check.outcomeName()}"
+             th:text="'Die Wallet führt das Credential noch als ' + ${walletState} + '. Der EDC-Watchdog übernimmt den Status, sobald seine zwischengespeicherte Status-Liste abläuft (bis 15 Minuten).'">Hinweis</div>
+    </th:block>
+    <form method="post" class="revocation-form" th:action="@{/participants/credential/revocation-check}"
+          th:attr="hx-post=@{/participants/credential/revocation-check}"
+          hx-target="closest .revocation-check" hx-swap="outerHTML" hx-disabled-elt="find button">
+        <input th:replace="~{layout :: csrf}">
+        <input type="hidden" name="id" th:value="${participantId}">
+        <input type="hidden" name="credential" th:value="${credentialId}">
+        <button type="submit" class="small" th:text="${check == null} ? 'Prüfen' : 'Erneut prüfen'"
+                title="Lädt die Status-Liste des Issuers frisch (ohne Cache) und liest das Bit dieses Credentials">Prüfen</button>
+    </form>
+</div>

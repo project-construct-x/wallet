@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head(${p.did()})}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <p class="crumbs"><a th:href="@{/participants}">Participants</a> /</p>
+    <div class="title-row">
+        <h1><span class="did" th:text="${p.did()}">did</span>
+            <span th:replace="~{layout :: state(${p.state()})}"></span>
+            <span th:if="${p.isProtected()}" class="badge super">Super-User</span></h1>
+        <a class="button" th:href="@{/issuer(pid=${p.id()})}">Issuer-Aktionen</a>
+    </div>
+    <p th:replace="~{layout :: context-id(${p.id()})}"></p>
+
+    <nav class="tabs">
+        <a th:each="t : ${ {'overview','dids','keys','credentials','requests','sts'} }"
+           th:href="@{/participants/view(id=${p.id()},tab=${t})}"
+           th:classappend="${t == tab} ? 'active'"
+           th:text="${t == 'overview'} ? 'Übersicht' : (${t == 'dids'} ? 'DIDs' : (${t == 'keys'} ? 'Schlüssel' : (${t == 'credentials'} ? 'Credentials' : (${t == 'requests'} ? 'Credential-Requests' : 'Zugangsdaten'))))">tab</a>
+    </nav>
+
+    <!-- ===== overview ===== -->
+    <section th:if="${tab == 'overview'}" class="split">
+        <table class="kv">
+            <tr><th>Participant-Context-ID</th><td class="mono" th:text="${p.id()}"></td></tr>
+            <tr><th>DID</th><td class="mono" th:text="${p.context().did}"></td></tr>
+            <tr><th>Status</th><td th:text="${p.state()}"></td></tr>
+            <tr><th>Angelegt</th><td th:text="${fmt.millis(p.context().createdAt)}"></td></tr>
+            <tr><th>Geändert</th><td th:text="${fmt.millis(p.context().lastModified)}"></td></tr>
+            <tr><th>DIDs</th><td th:text="${#lists.size(dids)}"></td></tr>
+            <tr><th>Schlüssel</th><td th:text="${#lists.size(keys)}"></td></tr>
+        </table>
+        <div>
+            <h2>Scopes</h2>
+            <form method="post" th:action="@{/participants/scopes}" class="inline-form">
+                <input th:replace="~{layout :: csrf}">
+                <input type="hidden" name="id" th:value="${p.id()}">
+                <input name="scopes" class="wide" th:value="${fmt.join(p.context().scopes)}" th:disabled="${p.isProtected()}">
+                <button type="submit" th:disabled="${p.isProtected()}">Speichern</button>
+            </form>
+            <p th:unless="${p.isProtected()}" class="small muted">Getrennt durch Leerzeichen oder Komma. Die Admin-Scopes
+                <code>identity-api:admin</code> und <code>issuer-admin-api:admin</code> vergibt die UI nicht: Mit beiden wird der
+                Participant zum Super-User und ist hier danach gesperrt, auch für das Zurücknehmen.</p>
+
+            <h2>Aktionen</h2>
+            <p th:if="${p.isProtected()}" class="small muted">Super-User sind gegen Deaktivieren, Löschen und Scope-Änderung gesperrt (API-Key: siehe Zugangsdaten), damit man sich nicht aussperrt.</p>
+            <div class="actions">
+                <form method="post" th:action="@{/participants/state}">
+                    <input th:replace="~{layout :: csrf}">
+                    <input type="hidden" name="id" th:value="${p.id()}">
+                    <input type="hidden" name="active" th:value="${!p.active()}">
+                    <button type="submit" th:disabled="${p.active() and p.isProtected()}" th:text="${p.active()} ? 'Deaktivieren' : 'Aktivieren'">Aktivieren</button>
+                </form>
+                <form method="post" th:action="@{/participants/delete}" th:attr="hx-confirm=${'Participant ' + p.id() + ' mit DIDs, Schlüsseln und Credentials löschen? Das ist nicht umkehrbar.'}">
+                    <input th:replace="~{layout :: csrf}">
+                    <input type="hidden" name="id" th:value="${p.id()}">
+                    <button type="submit" class="danger" th:disabled="${p.isProtected()}">Löschen</button>
+                </form>
+            </div>
+        </div>
+    </section>
+
+    <!-- ===== DIDs ===== -->
+    <section th:if="${tab == 'dids'}">
+        <p th:if="${#lists.isEmpty(dids)}" class="muted">Keine DIDs.</p>
+        <datalist id="endpoint-types"><option value="CredentialService"></option><option value="IssuerService"></option></datalist>
+        <article th:each="d : ${dids}" class="card">
+            <div class="title-row">
+                <h2 class="mono" th:text="${d.did()}">did</h2>
+                <span th:replace="~{layout :: state(${d.state()})}"></span>
+            </div>
+            <form method="post" th:action="@{/participants/did/publish}" class="inline-form">
+                <input th:replace="~{layout :: csrf}">
+                <input type="hidden" name="id" th:value="${p.id()}">
+                <input type="hidden" name="did" th:value="${d.did()}">
+                <input type="hidden" name="publish" th:value="${!d.published()}">
+                <button type="submit" th:text="${d.published()} ? 'Zurückziehen (unpublish)' : 'Veröffentlichen (publish)'">publish</button>
+            </form>
+
+            <h3>Service-Endpoints</h3>
+            <table>
+                <thead><tr><th>ID</th><th>Typ</th><th>URL</th><th></th></tr></thead>
+                <tbody>
+                <tr th:each="s : ${d.document().service}">
+                    <td class="mono small" th:text="${s.id}">id</td>
+                    <td th:text="${s.type}">type</td>
+                    <td class="mono small" th:text="${s.serviceEndpoint}">url</td>
+                    <td>
+                        <form method="post" th:action="@{/participants/did/endpoint/delete}" th:attr="hx-confirm=${'Endpoint ' + s.id + ' löschen?'}">
+                            <input th:replace="~{layout :: csrf}">
+                            <input type="hidden" name="id" th:value="${p.id()}">
+                            <input type="hidden" name="did" th:value="${d.did()}">
+                            <input type="hidden" name="endpointId" th:value="${s.id}">
+                            <button type="submit" class="small danger">löschen</button>
+                        </form>
+                    </td>
+                </tr>
+                </tbody>
+            </table>
+            <details>
+                <summary>Endpoint hinzufügen oder ersetzen</summary>
+                <form method="post" th:action="@{/participants/did/endpoint}" class="form">
+                    <input th:replace="~{layout :: csrf}">
+                    <input type="hidden" name="id" th:value="${p.id()}">
+                    <input type="hidden" name="did" th:value="${d.did()}">
+                    <label>Endpoint-ID <input name="endpointId" required th:value="${d.did() + '#credential-service'}" th:attr="data-endpoint-did=${d.did()}"></label>
+                    <label>Typ <input name="type" required list="endpoint-types" placeholder="z. B. CredentialService" data-endpoint-type></label>
+                    <p class="small muted">Vorschläge: <code>CredentialService</code>, <code>IssuerService</code> (DCP). Jeder andere Service-Typ kann frei eingetragen werden.</p>
+                    <label>URL <input name="url" required></label>
+                    <label class="check"><input type="checkbox" name="replace" value="true"> bestehenden Endpoint mit dieser ID ersetzen</label>
+                    <button type="submit">Speichern</button>
+                </form>
+            </details>
+            <details>
+                <summary>DID-Dokument (JSON)</summary>
+                <pre th:text="${fmt.json(d.document())}">{}</pre>
+            </details>
+        </article>
+    </section>
+
+    <!-- ===== keys ===== -->
+    <section th:if="${tab == 'keys'}">
+        <table>
+            <thead><tr><th>Key-ID</th><th>Status</th><th>Default</th><th>Private-Key-Alias</th><th>Erzeugt</th><th></th></tr></thead>
+            <tbody>
+            <tr th:each="k : ${keys}">
+                <td class="mono small" th:text="${k.resource().keyId}">key</td>
+                <td th:insert="~{layout :: state(${k.state()})}"></td>
+                <td th:text="${k.resource().defaultPair} ? 'ja' : ''"></td>
+                <td class="mono small" th:text="${k.resource().privateKeyAlias}">alias</td>
+                <td class="small" th:text="${fmt.millis(k.resource().timestamp)}">date</td>
+                <td class="actions">
+                    <form th:unless="${k.active() or k.revoked()}" method="post" th:action="@{/participants/key/activate}">
+                        <input th:replace="~{layout :: csrf}">
+                        <input type="hidden" name="id" th:value="${p.id()}">
+                        <input type="hidden" name="keyPairId" th:value="${k.resource().id}">
+                        <button type="submit" class="small">aktivieren</button>
+                    </form>
+                    <form th:unless="${k.revoked()}" method="post" th:action="@{/participants/key/revoke}"
+                          th:attr="hx-confirm=${'Schlüssel ' + k.resource().keyId + ' widerrufen? Er wird aus dem DID-Dokument entfernt; Signaturen damit sind nicht mehr prüfbar.'}">
+                        <input th:replace="~{layout :: csrf}">
+                        <input type="hidden" name="id" th:value="${p.id()}">
+                        <input type="hidden" name="keyPairId" th:value="${k.resource().id}">
+                        <button type="submit" class="small danger">widerrufen</button>
+                    </form>
+                </td>
+            </tr>
+            </tbody>
+        </table>
+
+        <details>
+            <summary>Schlüssel hinzufügen</summary>
+            <form method="post" th:action="@{/participants/key}" class="form">
+                <input th:replace="~{layout :: csrf}">
+                <input type="hidden" name="id" th:value="${p.id()}">
+                <label>Key-ID <input name="keyId" required th:value="${p.context().did + '#key-2'}"></label>
+                <label>Private-Key-Alias <input name="privateKeyAlias" required th:value="${p.context().did + '-alias-2'}"></label>
+                <label>Algorithmus <select name="algorithm"><option th:each="a : ${algorithms}" th:text="${a}" th:value="${a}">a</option></select></label>
+                <label class="check"><input type="checkbox" name="active" value="true" checked> aktivieren</label>
+                <label class="check"><input type="checkbox" name="makeDefault" value="true"> als Default</label>
+                <button type="submit">Anlegen</button>
+            </form>
+        </details>
+        <details>
+            <summary>Schlüssel rotieren</summary>
+            <p class="small muted">Der neue Schlüssel wird angelegt und aktiviert. Der alte bleibt für die angegebene Dauer im DID-Dokument, damit bereits signierte Tokens und Credentials prüfbar bleiben.</p>
+            <form method="post" th:action="@{/participants/key/rotate}" class="form">
+                <input th:replace="~{layout :: csrf}">
+                <input type="hidden" name="id" th:value="${p.id()}">
+                <label>Alter Schlüssel
+                    <select name="keyPairId">
+                        <option th:each="k : ${keys}" th:if="${k.active()}" th:value="${k.resource().id}" th:text="${k.resource().keyId}">key</option>
+                    </select>
+                </label>
+                <label>Neue Key-ID <input name="newKeyId" required th:value="${p.context().did + '#key-2'}"></label>
+                <label>Neuer Private-Key-Alias <input name="newPrivateKeyAlias" required th:value="${p.context().did + '-alias-2'}"></label>
+                <label>Algorithmus <select name="algorithm"><option th:each="a : ${algorithms}" th:text="${a}" th:value="${a}">a</option></select></label>
+                <label>Alter Schlüssel gültig noch (Sekunden) <input name="durationSeconds" type="number" min="0" value="86400"></label>
+                <button type="submit">Rotieren</button>
+            </form>
+        </details>
+    </section>
+
+    <!-- ===== credentials ===== -->
+    <section th:if="${tab == 'credentials'}">
+        <p th:if="${#lists.isEmpty(credentials)}" class="muted">Keine Credentials.</p>
+        <th:block th:unless="${#lists.isEmpty(credentials)}"><table th:replace="~{credential-table :: table(${credentials}, ${p.id()}, null)}"></table></th:block>
+    </section>
+
+    <!-- ===== requests ===== -->
+    <section th:if="${tab == 'requests'}">
+        <h2>Credential anfordern</h2>
+        <div class="flash info">Issuer-DID, Credential-Definition-ID sowie Credential-Typ und -Format muss der Betreiber der
+            ausstellenden Wallet bereitstellen. Sie ergeben sich aus der dort angelegten Credential Definition
+            (bei einem Issuer in dieser Wallet: Issuer-Aktionen → Credential Definitions).
+            Außerdem muss die Aussteller-Wallet die DID dieses Participants (<code th:text="${p.context().did}">did</code>)
+            bei sich als Holder registriert haben; sonst lehnt sie den Request ab.</div>
+        <form method="post" th:action="@{/participants/request}" class="form">
+            <input th:replace="~{layout :: csrf}">
+            <input type="hidden" name="id" th:value="${p.id()}">
+            <label>Issuer-DID <input name="issuerDid" required list="issuer-dids"></label>
+            <datalist id="issuer-dids"><option th:each="i : ${issuers}" th:value="${i}"></option></datalist>
+            <label>Credential-Definition-ID <input name="definitionId" required placeholder="membership-credential-def"></label>
+            <label>Credential-Typ <input name="credentialType" required th:value="${credentialTypePrefix}">
+                <span class="small muted">Vorgegeben ist der Construct-X-Präfix; den Namen anhängen, z. B.
+                    <code>https://w3id.org/constructx/credentials/v0.1/MembershipCredential</code>.</span></label>
+            <label>Format <select name="format"><option th:each="f : ${formats}" th:value="${f}" th:text="${f}">f</option></select>
+                <span class="small muted">Typ und Format werden nur in dieser Wallet beim Request vermerkt; an den Issuer geht nur die
+                    Credential-Definition-ID. Welches Format ausgestellt wird, bestimmt die Credential Definition beim Issuer.
+                    Angeboten werden die Formate, die EDC 0.18.2 ausstellen kann.</span></label>
+            <button type="submit" class="primary">Anfordern</button>
+        </form>
+
+        <h2>Requests</h2>
+        <div th:replace="~{request-table :: requests}"></div>
+    </section>
+
+    <!-- ===== access data: API key, STS client ===== -->
+    <section th:if="${tab == 'sts'}">
+        <div th:if="${notice}" class="flash success" th:text="${notice}">notice</div>
+        <div th:if="${apiKey != null or stsSecret != null}" class="flash info">Die Werte werden nur in dieser Antwort angezeigt
+            (Neuladen blendet sie wieder aus) und nicht zwischengespeichert. Das Anzeigen wird im Audit-Log protokolliert.</div>
+
+        <div class="split">
+            <div>
+                <h2>API-Key (Identity API)</h2>
+                <p th:if="${p.isProtected()}" class="small muted">Der API-Key eines Super-Users wird hier weder angezeigt noch neu erzeugt (Aussperrgefahr).</p>
+                <table class="kv" th:unless="${p.isProtected()}">
+                    <tr><th>API-Key</th>
+                        <td th:if="${apiKey}"><code class="secret" th:text="${apiKey}">key</code>
+                            <button type="button" class="small" th:attr="data-copy=${apiKey}">kopieren</button></td>
+                        <td th:unless="${apiKey}">
+                            <form method="post" th:action="@{/participants/access/reveal}" class="inline-form">
+                                <input th:replace="~{layout :: csrf}">
+                                <input type="hidden" name="id" th:value="${p.id()}">
+                                <input type="hidden" name="secret" value="apikey">
+                                <span class="mono muted">••••••••</span> <button type="submit" class="small">Anzeigen</button>
+                            </form></td></tr>
+                </table>
+                <form method="post" th:action="@{/participants/token}" th:unless="${p.isProtected()}"
+                      hx-confirm="Neuen API-Key erzeugen? Der alte Key wird sofort ungültig.">
+                    <input th:replace="~{layout :: csrf}">
+                    <input type="hidden" name="id" th:value="${p.id()}">
+                    <button type="submit">API-Key neu erzeugen</button>
+                </form>
+            </div>
+            <div>
+                <h2>STS-Client</h2>
+                <table class="kv">
+                    <tr><th>Client-ID</th><td class="mono" th:text="${clientId}">did</td></tr>
+                    <tr><th>Client-Secret</th>
+                        <td th:if="${stsSecret}"><code class="secret" th:text="${stsSecret}">secret</code>
+                            <button type="button" class="small" th:attr="data-copy=${stsSecret}">kopieren</button></td>
+                        <td th:unless="${stsSecret}">
+                            <form method="post" th:action="@{/participants/access/reveal}" class="inline-form">
+                                <input th:replace="~{layout :: csrf}">
+                                <input type="hidden" name="id" th:value="${p.id()}">
+                                <input type="hidden" name="secret" value="sts">
+                                <span class="mono muted">••••••••</span> <button type="submit" class="small">Anzeigen</button>
+                            </form></td></tr>
+                </table>
+                <p class="small muted">Der STS liest das Secret bei jeder Token-Anfrage aus dem Vault; ein neues Secret gilt sofort.
+                    Controlplanes, die sich mit dem alten Secret anmelden, bekommen danach keine Tokens mehr, bis sie den neuen Wert haben.</p>
+                <div class="actions">
+                    <form method="post" th:action="@{/participants/sts/regenerate}"
+                          hx-confirm="Neues STS-Secret erzeugen? Das alte wird sofort ungültig.">
+                        <input th:replace="~{layout :: csrf}">
+                        <input type="hidden" name="id" th:value="${p.id()}">
+                        <button type="submit">Secret neu erzeugen</button>
+                    </form>
+                </div>
+                <form method="post" th:action="@{/participants/sts/set}" class="inline-form"
+                      hx-confirm="STS-Secret auf diesen Wert setzen? Das alte wird sofort ungültig.">
+                    <input th:replace="~{layout :: csrf}">
+                    <input type="hidden" name="id" th:value="${p.id()}">
+                    <input type="password" name="secret" required minlength="16" autocomplete="new-password" placeholder="eigenes Secret, mind. 16 Zeichen">
+                    <button type="submit">Secret setzen</button>
+                </form>
+            </div>
+        </div>
+
+        <h2>Anbindung der Controlplane</h2>
+        <div class="flash info">Die Controlplane (Connector) holt ihre Tokens beim STS dieser Wallet mit der Client-ID und dem
+            Client-Secret oben. Dass sie diese Daten erhält, liegt beim Betreiber: Client-ID und Token-URL gehören in ihre Konfiguration
+            (<code>edc.iam.sts.oauth.client.id</code>, <code>edc.iam.sts.oauth.token.url</code>), das Secret in ihren Vault unter dem
+            Alias aus <code>edc.iam.sts.oauth.client.secret.alias</code>. Nach einem neuen Secret muss auch dieser Vault-Eintrag
+            aktualisiert werden.</div>
+    </section>
+</main>
+</body>
+</html>

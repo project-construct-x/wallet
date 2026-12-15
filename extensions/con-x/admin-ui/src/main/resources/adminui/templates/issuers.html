@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Issuer-Aktionen')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <h1>Issuer-Aktionen: Participant wählen</h1>
+    <p th:replace="~{layout :: governance-hint}"></p>
+    <table>
+        <thead><tr><th>Participant (DID)</th><th>Status</th></tr></thead>
+        <tbody>
+        <tr th:each="p : ${participants}">
+            <td th:insert="~{layout :: participant(${p.did()}, ${p.id()}, @{/issuer(pid=${p.id()})})}"></td>
+            <td th:insert="~{layout :: state(${p.state()})}"></td>
+        </tr>
+        </tbody>
+    </table>
+</main>
+</body>
+</html>

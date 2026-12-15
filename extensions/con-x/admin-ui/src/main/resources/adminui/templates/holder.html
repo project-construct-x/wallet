@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Holder')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <p class="crumbs"><a th:href="@{/issuer}">Issuer-Aktionen</a> / <a th:href="@{/issuer(pid=${pid},tab='holders')}" th:text="${pidDid}">pid</a> /</p>
+    <h1 th:text="${create} ? 'Holder anlegen' : 'Holder ' + ${holderId}">Holder</h1>
+    <div th:if="${error}" class="flash error" th:text="${error}">Fehler</div>
+    <div th:if="${notice}" class="flash info" th:text="${notice}">Hinweis</div>
+    <div th:if="${otherIssuers != null and !#lists.isEmpty(otherIssuers)}" class="flash info"
+         th:text="'Diese DID ist in dieser Wallet schon Holder bei ' + ${#strings.listJoin(otherIssuers, ', ')} + '. EDC sucht den Holder einer Credential-Anfrage nur über die DID, nicht pro Issuer: Anfragen an diesen Issuer können den Holder-Eintrag des anderen erwischen (dessen Properties, dessen Holder-ID).'">Hinweis</div>
+
+    <th:block th:if="${create}">
+    <!--/* Schritt 1: zuerst die DID. Ein GET-Formular ohne CSRF-Feld, damit kein Token in der URL landet. */-->
+    <form method="get" th:action="@{/issuer/holder}" class="form" autocomplete="off">
+        <input type="hidden" name="pid" th:value="${pid}">
+        <label>1. DID
+            <span class="inline-form">
+                <input class="wide mono" name="did" required th:value="${did}" th:readonly="${step == 2}"
+                       placeholder="did:web:consumer-wallet:user:consumer"
+                       th:attr="autofocus=${step == 1} ? 'autofocus' : null, data-caret-end=${step == 1} ? 'true' : null">
+                <button th:if="${step == 1}" type="submit" class="primary">Weiter</button>
+                <a th:if="${step == 2}" class="button" th:href="@{/issuer/holder(pid=${pid},did=${did},edit='')}">ändern</a>
+            </span>
+        </label>
+        <p class="small muted">Daran erkennt der Issuer den Holder: Fordert eine Wallet ein Credential an, wird die DID aus ihrem
+                Token (<code>iss</code>) mit diesem Feld verglichen; sie muss exakt übereinstimmen. Bei <code>VC1_0_JWT</code> wird
+                sie außerdem als Subject ins Credential geschrieben, bei <code>VC2_0_JOSE</code> nur über die Property <code>id</code> (siehe unten).</p>
+        <p th:if="${step == 1}" class="small muted">Mit „Weiter“ werden Holder-ID, Name und Properties freigeschaltet.</p>
+    </form>
+
+    <!--/* Schritt 2: erst nach der DID bearbeitbar (fieldset disabled bis dahin; deaktivierte Felder werden nicht gesendet). */-->
+    <form method="post" th:action="@{/issuer/holder}" class="form" autocomplete="off">
+        <input th:replace="~{layout :: csrf}">
+        <input type="hidden" name="pid" th:value="${pid}">
+        <input type="hidden" name="create" value="true">
+        <input type="hidden" name="did" th:value="${did}">
+        <fieldset class="step" th:disabled="${step == 1}">
+            <label>2. Holder-ID
+                <input name="holderId" required th:value="${holderId}">
+                <span class="small muted">Interner Schlüssel des Holder-Eintrags beim Issuer, frei wählbar und später nicht änderbar. Er muss in
+                der ganzen Wallet eindeutig sein, auch über verschiedene Issuer-Participants hinweg. Er taucht in keinem Credential auf.
+                Vorbelegt mit der DID; das ist üblich.</span>
+            </label>
+            <label>Name
+                <input name="name" th:value="${name}" placeholder="Beispiel GmbH">
+                <span class="small muted">Optional, nur zur Anzeige. Frei wählbar, wird nicht geprüft und nicht ins Credential übernommen.</span>
+            </label>
+            <label><span>Properties (JSON-Objekt)</span>
+            <span class="small muted">Nur für <code>holder</code>-Attestations: Deren Claims kommen von hier. Wer ausschließlich mit
+                <code>dev</code>-Attestations arbeitet, lässt <code>{}</code> unverändert; <code>dev</code>-Attestations nehmen ihre Claims aus
+                der eigenen Konfiguration und nutzen vom Holder nur die DID. Die vorbelegte Property <code>id</code> (= DID) wird über das
+                Mapping <code>id</code> → <code>credentialSubject.id</code> der Credential Definition zur Holder-DID im Credential; für
+                <code>VC2_0_JOSE</code> ist das nötig. Daneben braucht es mindestens eine weitere Property, die auf
+                <code>credentialSubject.…</code> gemappt wird: Ein Credential, dessen Subject nur die <code>id</code> enthält, lehnt die Wallet
+                des Holders ab.</span>
+                <textarea name="properties" rows="10" class="code" spellcheck="false" th:text="${properties}">{}</textarea>
+            </label>
+            <button type="submit" class="primary">Anlegen</button>
+        </fieldset>
+    </form>
+    </th:block>
+
+    <form th:unless="${create}" method="post" th:action="@{/issuer/holder}" class="form">
+        <input th:replace="~{layout :: csrf}">
+        <input type="hidden" name="pid" th:value="${pid}">
+        <input type="hidden" name="create" value="false">
+        <label>Holder-ID
+            <input name="holderId" required th:value="${holderId}" readonly>
+            <span class="small muted">Interner Schlüssel des Holder-Eintrags beim Issuer, nicht änderbar. Taucht in keinem Credential auf.</span>
+        </label>
+        <label>DID
+            <input name="did" required th:value="${did}" readonly>
+            <span class="small muted">Daran erkennt der Issuer den Holder: Fordert eine Wallet ein Credential an, wird die DID aus ihrem
+                Token (<code>iss</code>) mit diesem Feld verglichen; sie muss exakt übereinstimmen. Bei <code>VC1_0_JWT</code> wird
+                sie außerdem als Subject ins Credential geschrieben, bei <code>VC2_0_JOSE</code> nur über die Property <code>id</code> (siehe unten).
+                Nicht änderbar: Ausgestellte Credentials laufen auf diese DID, Offboarding und Widerruf finden sie darüber. Für eine
+                andere DID einen neuen Holder anlegen.</span>
+        </label>
+        <label>Name
+            <input name="name" th:value="${name}" placeholder="Beispiel GmbH">
+            <span class="small muted">Optional, nur zur Anzeige. Frei wählbar, wird nicht geprüft und nicht ins Credential übernommen.</span>
+        </label>
+        <label><span>Properties (JSON-Objekt)</span>
+            <span class="small muted">Nur für <code>holder</code>-Attestations: Deren Claims kommen von hier. Wer ausschließlich mit
+                <code>dev</code>-Attestations arbeitet, lässt <code>{}</code> unverändert; <code>dev</code>-Attestations nehmen ihre Claims aus
+                der eigenen Konfiguration und nutzen vom Holder nur die DID. Die vorbelegte Property <code>id</code> (= DID) wird über das
+                Mapping <code>id</code> → <code>credentialSubject.id</code> der Credential Definition zur Holder-DID im Credential; für
+                <code>VC2_0_JOSE</code> ist das nötig. Daneben braucht es mindestens eine weitere Property, die auf
+                <code>credentialSubject.…</code> gemappt wird: Ein Credential, dessen Subject nur die <code>id</code> enthält, lehnt die Wallet
+                des Holders ab.</span>
+            <textarea name="properties" rows="10" class="code" spellcheck="false" th:text="${properties}">{}</textarea>
+        </label>
+        <button type="submit" class="primary">Speichern</button>
+    </form>
+
+    <th:block th:unless="${create}">
+        <h2>Ausgestellte Credentials</h2>
+        <p th:if="${issued == null or #lists.isEmpty(issued)}" class="muted">Keine.</p>
+        <table th:if="${issued != null and !#lists.isEmpty(issued)}">
+            <thead><tr><th>Typ</th><th>Status</th><th>Ablauf</th><th>Widerrufbar</th></tr></thead>
+            <tbody>
+            <tr th:each="c : ${issued}">
+                <td><a th:href="@{/issuer/credential(pid=${pid},id=${c.id()})}" th:text="${fmt.join(c.types())}">t</a></td>
+                <td th:insert="~{layout :: state(${c.state()})}"></td>
+                <td class="small" th:text="${fmt.instant(c.expiration())}">exp</td>
+                <td th:text="${c.revocable()} ? 'ja' : 'nein'">ja</td>
+            </tr>
+            </tbody>
+        </table>
+
+        <h2>Entfernen</h2>
+        <div class="actions">
+            <form method="post" th:action="@{/issuer/holder/offboard}"
+                  th:attr="hx-confirm=${'Offboarding: alle widerrufbaren Credentials dieses Holders widerrufen (' + (issued == null ? 0 : #lists.size(issued)) + ' ausgestellt) und den Holder löschen? Das ist nicht umkehrbar.'}">
+                <input th:replace="~{layout :: csrf}">
+                <input type="hidden" name="pid" th:value="${pid}">
+                <input type="hidden" name="id" th:value="${holderId}">
+                <button type="submit" class="danger">Offboarden (widerrufen + löschen)</button>
+            </form>
+            <form method="post" th:action="@{/issuer/holder/delete}" th:attr="hx-confirm=${'Holder löschen? Ausgestellte Credentials bleiben gültig.'}">
+                <input th:replace="~{layout :: csrf}">
+                <input type="hidden" name="pid" th:value="${pid}">
+                <input type="hidden" name="id" th:value="${holderId}">
+                <button type="submit" class="danger">Nur löschen</button>
+            </form>
+        </div>
+    </th:block>
+</main>
+</body>
+</html>

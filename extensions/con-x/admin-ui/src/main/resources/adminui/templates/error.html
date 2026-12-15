@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Fehler')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div class="flashes">
+        <div th:each="f : ${flashes}" th:unless="${f.message() == message}" class="flash" th:classappend="${f.cssClass()}" th:text="${f.message()}">Meldung</div>
+    </div>
+    <h1>Fehler <span class="muted" th:text="${status}">400</span></h1>
+    <div class="flash error" th:text="${message}">Meldung</div>
+    <p><a th:href="@{/}">Zum Dashboard</a></p>
+</main>
+</body>
+</html>

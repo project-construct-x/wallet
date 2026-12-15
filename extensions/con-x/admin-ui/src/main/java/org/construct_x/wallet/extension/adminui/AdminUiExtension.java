@@ -30,6 +30,7 @@ import org.construct_x.wallet.extension.adminui.web.LogController;
 import org.construct_x.wallet.extension.adminui.web.LoginController;
 import org.construct_x.wallet.extension.adminui.web.LogoutController;
 import org.construct_x.wallet.extension.adminui.web.ParticipantController;
+import org.construct_x.wallet.extension.adminui.web.RelativeLocationFeature;
 import org.construct_x.wallet.extension.adminui.web.SecurityHeadersFilter;
 import org.construct_x.wallet.extension.adminui.web.StaticResourceController;
 import org.construct_x.wallet.extension.adminui.web.TemplateRenderer;
@@ -190,6 +191,7 @@ public class AdminUiExtension implements ServiceExtension {
 
         webService.registerResource(CONTEXT_ALIAS, new AuthenticationFilter(sessions, authenticator, config));
         webService.registerResource(CONTEXT_ALIAS, new SecurityHeadersFilter());
+        webService.registerResource(CONTEXT_ALIAS, new RelativeLocationFeature());
         webService.registerResource(CONTEXT_ALIAS, new StaticResourceController());
         webService.registerResource(CONTEXT_ALIAS, new LoginController(ui, sessions, authenticator, throttle, audit, config));
         webService.registerResource(CONTEXT_ALIAS, new LogoutController(ui, sessions, audit, config));

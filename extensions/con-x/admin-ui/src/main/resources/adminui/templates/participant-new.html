@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Participant anlegen')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <p class="crumbs"><a th:href="@{/participants}">Participants</a> /</p>
+    <h1>Participant anlegen</h1>
+    <div th:if="${error}" class="flash error" th:text="${error}">Fehler</div>
+    <div th:if="${notice}" class="flash info" th:text="${notice}">Hinweis</div>
+
+    <!--/* Schritt 1: zuerst die DID. Ein GET-Formular ohne CSRF-Feld, damit kein Token in der URL landet. */-->
+    <form method="get" th:action="@{/participants/new}" class="form" autocomplete="off">
+        <label>1. DID
+            <span class="inline-form">
+                <input class="wide mono" name="did" required th:value="${form.did()}" th:readonly="${step == 2}"
+                       th:attr="autofocus=${step == 1} ? 'autofocus' : null, data-caret-end=${step == 1} ? 'true' : null">
+                <button th:if="${step == 1}" type="submit" class="primary">Weiter</button>
+                <a th:if="${step == 2}" class="button" th:href="@{/participants/new(did=${form.did()},edit='')}">ändern</a>
+            </span>
+        </label>
+        <p th:if="${step == 1}" class="small muted">
+            Der Anfang <code>did:web:&lt;host&gt;:</code> ist mit der Adresse dieser Wallet vorbelegt; ergänze den Pfad, z. B.
+            <code>user:alpha</code>. Mit „Weiter“ werden die übrigen Felder mit daraus abgeleiteten Vorschlägen freigeschaltet.
+        </p>
+    </form>
+
+    <!--/* Schritt 2: erst nach der DID bearbeitbar (fieldset disabled bis dahin; deaktivierte Felder werden nicht gesendet). */-->
+    <form method="post" th:action="@{/participants}" class="form" autocomplete="off">
+        <input th:replace="~{layout :: csrf}">
+        <input type="hidden" name="did" th:value="${form.did()}">
+        <fieldset class="step" th:disabled="${step == 1}">
+            <label>2. Participant-Context-ID
+                <input name="participantContextId" required pattern="[A-Za-z0-9._\-]+" title="Buchstaben, Ziffern, - _ ."
+                       th:value="${form.participantContextId()}">
+            </label>
+            <p class="small muted">Frei wählbar, muss aber eindeutig sein und darf nur Buchstaben, Ziffern, <code>-</code>, <code>_</code>
+                und <code>.</code> enthalten: Sie steht unverändert in den Service-Endpoint-URLs und in Vault-Aliasen. Später nicht änderbar.</p>
+            <fieldset>
+                <legend>Schlüssel</legend>
+                <label>Key-ID <input name="keyId" required th:value="${form.keyId()}"></label>
+                <label>Private-Key-Alias <input name="privateKeyAlias" required th:value="${form.privateKeyAlias()}"></label>
+                <label>Algorithmus
+                    <select name="algorithm">
+                        <option th:each="a : ${algorithms}" th:value="${a}" th:text="${a}" th:selected="${a == form.algorithm()}">Ed25519</option>
+                    </select>
+                </label>
+            </fieldset>
+            <fieldset>
+                <legend>Service-Endpoints im DID-Dokument</legend>
+                <p class="small muted"><code>{participantContextId}</code> wird beim Speichern ersetzt. Leer lassen, um den Endpoint wegzulassen.</p>
+                <label>CredentialService <input name="credentialServiceUrl" th:value="${form.credentialServiceUrl()}"></label>
+                <label>IssuerService <input name="issuerServiceUrl" th:value="${form.issuerServiceUrl()}"></label>
+            </fieldset>
+            <label class="check"><input type="checkbox" name="active" value="true" th:checked="${form.active()}"> sofort aktivieren</label>
+            <button type="submit" class="primary">Anlegen</button>
+        </fieldset>
+    </form>
+</main>
+</body>
+</html>

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:fragment="head(title)">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <meta name="htmx-config"
+          content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"refreshOnHistoryMiss":true,"selfRequestsOnly":true,"responseHandling":[{"code":"204","swap":false},{"code":"...","swap":true}]}'>
+    <title th:text="${title} + (${hostname} != null ? ' · ' + ${hostname} : '') + ' · Wallet Admin'">Wallet Admin</title>
+    <link rel="stylesheet" th:href="@{/static/app.css(v=${assetVersion})}">
+    <script th:src="@{/static/htmx.min.js(v=${assetVersion})}" defer></script>
+    <script th:src="@{/static/app.js(v=${assetVersion})}" defer></script>
+</head>
+<body>
+
+<header th:fragment="nav" class="sidebar">
+    <a class="brand" th:href="@{/}"><img th:src="@{/static/construct-x-logo.jpg(v=${assetVersion})}" alt="Construct-X"></a>
+    <div class="instance">
+        <span class="product">Wallet Admin</span>
+        <span class="hostname mono" th:text="${hostname}" th:title="'edc.hostname: ' + ${hostname}">localhost</span>
+    </div>
+    <nav aria-label="Hauptmenü">
+        <a th:href="@{/}" th:classappend="${nav == 'dashboard'} ? 'active'">Dashboard</a>
+        <a th:href="@{/participants}" th:classappend="${nav == 'participants'} ? 'active'">Participants</a>
+        <a th:href="@{/issuer}" th:classappend="${nav == 'issuer'} ? 'active'">Issuer-Aktionen</a>
+        <a th:href="@{/logs}" th:classappend="${nav == 'logs'} ? 'active'">Logs</a>
+    </nav>
+    <form class="view-options" method="post" th:action="@{/view/super-users}">
+        <input type="hidden" name="_csrf" th:value="${csrf}">
+        <input type="hidden" name="back" th:value="${currentPath}">
+        <label class="check small" title="Super-User-Participants (z. B. der Admin) und alles, was ihnen gehört, in Listen und Dashboard zeigen">
+            <input type="checkbox" name="show" value="true" data-autosubmit th:checked="${showSuperUsers}"> Super-User anzeigen
+        </label>
+        <noscript><button type="submit" class="small">Übernehmen</button></noscript>
+    </form>
+    <form class="logout" method="post" th:action="@{/logout}">
+        <input type="hidden" name="_csrf" th:value="${csrf}">
+        <span class="muted small" th:text="'Angemeldet: ' + ${principal}">admin</span>
+        <button type="submit" class="link">Abmelden</button>
+    </form>
+</header>
+
+<div th:fragment="flashes" class="flashes">
+    <div th:each="f : ${flashes}" class="flash" th:classappend="${f.cssClass()}" th:text="${f.message()}">Meldung</div>
+</div>
+
+<input th:fragment="csrf" type="hidden" name="_csrf" th:value="${csrf}">
+
+<!--/* Pages name a participant by its DID; the participant context id (Identity API paths, vault aliases) stays visible below it */-->
+<p th:fragment="context-id(id)" class="small muted context-id">Participant-Context-ID: <span class="mono" th:text="${id}">id</span></p>
+
+<!--/* A participant in a list: its DID (linked if href is given), the context id in small print below if it differs */-->
+<th:block th:fragment="participant(did, id, href)"><a th:if="${href != null}" class="did" th:href="${href}" th:text="${did}">did</a><span th:unless="${href != null}" class="did" th:text="${did}">did</span><span th:if="${did != id}" class="list-context-id small muted">ID: <span class="mono" th:text="${id}">id</span></span></th:block>
+
+<!--/* Issuer-Aktionen (selection and per-participant page): issuing is a governance question, not a technical one */-->
+<p th:fragment="governance-hint" class="muted">Technisch kann jeder Participant Credentials ausstellen. Ob das fachlich notwendig oder sinnvoll ist, hängt von den Anforderungen des jeweiligen Use Cases ab und muss mit der Dataspace-Governance abgestimmt werden.</p>
+
+<span th:fragment="state(value)" class="badge" th:classappend="'state-' + ${#strings.toLowerCase(value)}" th:text="${value}">STATE</span>
+
+</body>
+</html>

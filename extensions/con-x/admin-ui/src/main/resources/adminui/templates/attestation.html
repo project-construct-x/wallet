@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Attestation')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <p class="crumbs"><a th:href="@{/issuer}">Issuer-Aktionen</a> / <a th:href="@{/issuer(pid=${pid},tab='attestations')}" th:text="${pidDid}">pid</a> /</p>
+    <h1 th:text="${create} ? 'Attestation anlegen' : 'Attestation ' + ${id}">Attestation</h1>
+    <div th:if="${error}" class="flash error" th:text="${error}">Fehler</div>
+    <div th:unless="${create}" class="flash info">
+        Speichern ersetzt die Attestation: alte Version löschen und neue mit derselben ID anlegen, in einer Transaktion.
+        Ist die neue Version ungültig, bleibt die alte erhalten. Die Änderung gilt nur für neu ausgestellte Credentials;
+        Holder müssen ihr Credential neu anfordern.
+        <th:block th:unless="${#lists.isEmpty(usedBy)}"><br>Verwendet von: <span th:text="${#strings.listJoin(usedBy, ', ')}">defs</span></th:block>
+    </div>
+    <form method="post" th:action="@{/issuer/attestation}" class="form">
+        <input th:replace="~{layout :: csrf}">
+        <input type="hidden" name="pid" th:value="${pid}">
+        <input type="hidden" name="create" th:value="${create}">
+        <label>ID <input name="id" required th:value="${id}" th:readonly="${!create}" placeholder="dev-def-1"></label>
+        <label>Typ
+            <select name="type" data-toggles-config>
+                <option th:each="t : ${types}" th:value="${t}" th:selected="${t == type}"
+                        th:text="${t} + (${registered.contains(t)} ? '' : ' (in dieser Runtime nicht registriert)')">dev</option>
+            </select>
+        </label>
+        <div class="small muted">
+            <p><b>dev</b> (nicht für Produktion): Claims stehen in der Attestation. <code>default</code> gilt für alle Holder,
+                Einträge mit einer DID als Schlüssel gelten nur für diesen Holder, <code>blackList</code> sperrt DIDs.
+                Die Daten liegen unter <code>content</code>; eine Regel prüft also z. B. <code>content.isMember</code>.</p>
+            <p><b>holder</b>: keine Konfiguration; die Claims kommen aus den <code>properties</code> des Holders
+                (<a th:href="@{/issuer(pid=${pid},tab='holders')}">Holder-Liste</a>) und stehen direkt bereit (<code>isMember</code>).</p>
+        </div>
+        <label id="attestation-config" th:hidden="${type == 'holder'}">Konfiguration (JSON-Objekt)
+            <textarea name="configuration" rows="16" class="code" spellcheck="false" th:text="${configuration}">{}</textarea>
+        </label>
+        <button type="submit" class="primary" th:text="${create} ? 'Anlegen' : 'Ersetzen'">Speichern</button>
+    </form>
+</main>
+</body>
+</html>

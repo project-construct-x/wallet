@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Issuance-Prozess')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <p class="crumbs"><a th:href="@{/issuer}">Issuer-Aktionen</a> / <a th:href="@{/issuer(pid=${pid},tab='processes')}" th:text="${pidDid}">pid</a> /</p>
+    <h1>Issuance-Prozess <span th:replace="~{layout :: state(${process.stateAsString()})}"></span></h1>
+    <table class="kv">
+        <tr><th>ID</th><td class="mono" th:text="${process.id}"></td></tr>
+        <tr><th>Holder</th><td class="mono" th:text="${process.holderId}"></td></tr>
+        <tr><th>Holder-PID</th><td class="mono" th:text="${process.holderPid}"></td></tr>
+        <tr><th>Credential Definitions</th><td th:text="${fmt.join(process.credentialDefinitions)}"></td></tr>
+        <tr><th>Formate</th><td th:text="${process.credentialFormats}"></td></tr>
+        <tr><th>Angelegt</th><td th:text="${fmt.millis(process.createdAt)}"></td></tr>
+        <tr><th>Letzte Statusänderung</th><td th:text="${fmt.millis(process.stateTimestamp)}"></td></tr>
+        <tr><th>Versuche im Status</th><td th:text="${process.stateCount}"></td></tr>
+        <tr th:if="${process.errorDetail}"><th>Fehler</th><td class="error-text" th:text="${process.errorDetail}"></td></tr>
+    </table>
+    <h2>Claims</h2>
+    <pre th:text="${fmt.json(process.claims)}">{}</pre>
+</main>
+</body>
+</html>

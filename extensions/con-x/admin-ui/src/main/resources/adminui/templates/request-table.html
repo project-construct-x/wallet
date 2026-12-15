@@ -1,0 +1,26 @@
+<!--/* Credential requests of a holder (htmx). Variables: participantId, requests, live. Rendered alone as the answer to a
+       poll (poll=1, does not extend the session) and included on the "requests" tab. While live, it replaces itself every
+       few seconds; the answer without hx attributes ends the polling. */-->
+<div th:fragment="requests" id="request-table"
+     th:attr="hx-get=${live} ? @{/participants/requests(id=${participantId},poll=1)} : null,
+              hx-trigger=${live} ? 'every 2s' : null,
+              hx-swap=${live} ? 'outerHTML' : null">
+    <p th:if="${#lists.isEmpty(requests)}" class="muted">Keine Requests.</p>
+    <table th:unless="${#lists.isEmpty(requests)}">
+        <thead><tr><th>Zeit</th><th>Issuer</th><th>Credentials</th><th>Status</th><th>Fehler</th></tr></thead>
+        <tbody>
+        <tr th:each="r : ${requests}">
+            <td class="small" th:text="${fmt.millis(r.request().stateTimestamp)}">t</td>
+            <td class="mono small" th:text="${r.request().issuerDid}">issuer</td>
+            <td class="small"><div th:each="c : ${r.request().idsAndFormats}" th:text="${c.credentialType() + ' (' + c.id() + ', ' + c.format() + ')'}">c</div></td>
+            <td th:insert="~{layout :: state(${r.state()})}"></td>
+            <td class="small error-text" th:text="${r.request().errorDetail}"></td>
+        </tr>
+        </tbody>
+    </table>
+    <p th:if="${live}" class="small muted"><span class="badge state-active">live</span> Wird alle 2 s aktualisiert, solange ein Request
+        offen ist, höchstens 2 Minuten nach seiner letzten Statusänderung.</p>
+    <p th:if="${!live and stalled}" class="small muted">Ein Request steht noch auf <code>REQUESTED</code>: Der Issuer hat ihn angenommen,
+        aber kein Credential zugestellt. Scheitert die Zustellung, meldet der Issuer das der Holder-Wallet nicht; der Grund steht dann
+        im Log der Holder-Wallet (Fehler beim Speichern) oder des Issuers. Zum erneuten Prüfen die Seite neu laden.</p>
+</div>

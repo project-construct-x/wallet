@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Anmelden')}"></head>
+<body class="login-page">
+<main class="login">
+    <img class="login-logo" th:src="@{/static/construct-x-logo.jpg(v=${assetVersion})}" alt="Construct-X">
+    <h1>Wallet Admin</h1>
+    <p class="hostname mono" th:text="${hostname}">localhost</p>
+    <p class="muted">Anmeldung mit dem Super-User-API-Key (<code>base64(id).secret</code>).</p>
+    <div th:if="${info}" class="flash info" th:text="${info}">Info</div>
+    <div th:if="${error}" class="flash error" th:text="${error}">Fehler</div>
+    <form method="post" th:action="@{/login}" autocomplete="off">
+        <label for="apiKey">API-Key</label>
+        <input id="apiKey" name="apiKey" type="password" required autofocus autocomplete="off">
+        <button type="submit" class="primary">Anmelden</button>
+    </form>
+</main>
+</body>
+</html>

@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="de" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{layout :: head('Logs')}"></head>
+<body hx-boost="true">
+<header th:replace="~{layout :: nav}"></header>
+<main>
+    <div th:replace="~{layout :: flashes}"></div>
+    <h1>Logs</h1>
+    <p class="small muted">Log-Ausgabe dieser Wallet-Instanz seit dem letzten Start (höchstens die letzten
+        <span th:text="${capacity}">2000</span> Einträge, nur im Speicher). Bei mehreren Instanzen zeigt jede nur ihr eigenes Log;
+        dauerhaft und zentral bleibt das Container-Log (<code>docker logs</code> / <code>kubectl logs</code>) maßgeblich.</p>
+
+    <form id="log-filter" class="inline-form log-filter" th:action="@{/logs}" method="get"
+          th:attr="hx-get=@{/logs/lines}" hx-target="#log-table" hx-swap="innerHTML"
+          hx-trigger="change, input changed delay:400ms from:input[name='q'], submit">
+        <label class="check">Level
+            <select name="level">
+                <option th:each="l : ${levels}" th:value="${l.name()}" th:selected="${l.name() == level}"
+                        th:text="${l.name() == 'SEVERE'} ? 'nur SEVERE' : 'ab ' + ${l.name()}">INFO</option>
+            </select>
+        </label>
+        <input name="q" class="wide" type="search" th:value="${q}" placeholder="Suchen (Text, auch in Stacktraces)" aria-label="Suchen">
+        <label class="check"><input type="checkbox" name="live" value="1" th:checked="${live}"> live</label>
+    </form>
+
+    <div id="log-table" th:insert="~{logs-lines :: table}"></div>
+    <div th:replace="~{logs-lines :: poller}"></div>
+</main>
+</body>
+</html>

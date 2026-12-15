@@ -20,6 +20,7 @@ import org.construct_x.wallet.extension.adminui.UiTestFixtures;
 import org.construct_x.wallet.extension.adminui.facade.UiException;
 import org.construct_x.wallet.extension.adminui.session.UiSession;
 import org.construct_x.wallet.extension.adminui.session.UiSession.Flash;
+import org.eclipse.edc.spi.monitor.Monitor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -36,7 +37,7 @@ import static org.mockito.Mockito.verify;
 class AuditedActionTest {
 
     private final Audit audit = mock();
-    private final UiSupport ui = new UiSupport(mock(TemplateRenderer.class), UiTestFixtures.config(), UnaryOperator.identity(), audit);
+    private final UiSupport ui = new UiSupport(mock(TemplateRenderer.class), UiTestFixtures.config(), UnaryOperator.identity(), audit, mock(Monitor.class));
     private final HttpServletRequest request = mock();
     private UiSession session;
 

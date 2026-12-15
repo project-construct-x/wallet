@@ -110,7 +110,7 @@ public class IssuerController {
             ui.session(request).flash(Flash.Level.SUCCESS, create ? "Holder angelegt" : "Holder gespeichert");
             return ui.redirect(tabLink(pid, "holders"));
         } catch (RuntimeException e) {
-            var message = UiSupport.uiFailure(e).getMessage();
+            var message = ui.failure(e).displayMessage();
             var formUrl = create ? link("/issuer/holder", "pid", pid, "did", did) : link("/issuer/holder", "pid", pid, "id", holderId);
             return ui.pageAt(request, formUrl, "holder", () -> model("nav", "issuer", "pid", pid, "create", create, "step", 2, "holderId", holderId, "did", did,
                     "name", name, "properties", properties, "otherIssuers", create ? otherIssuers(pid, did) : List.of(), "error", message));
@@ -225,7 +225,7 @@ public class IssuerController {
             ui.session(request).flash(Flash.Level.SUCCESS, create ? "Attestation angelegt" : "Attestation ersetzt (gilt für neu ausgestellte Credentials)");
             return ui.redirect(tabLink(pid, "attestations"));
         } catch (RuntimeException e) {
-            var message = UiSupport.uiFailure(e).getMessage();
+            var message = ui.failure(e).displayMessage();
             var formUrl = create ? link("/issuer/attestation", "pid", pid) : link("/issuer/attestation", "pid", pid, "id", id);
             return ui.pageAt(request, formUrl, "attestation", () -> model("nav", "issuer", "pid", pid, "types", IssuerFacade.UI_ATTESTATION_TYPES,
                     "registered", issuers.registeredAttestationTypes(), "create", create, "id", id, "type", type,
@@ -317,7 +317,7 @@ public class IssuerController {
             return ui.redirect(tabLink(pid, "definitions"));
         } catch (RuntimeException e) {
             ui.audit(request, auditAction, pid + " " + (create ? id : expected), false);
-            var message = UiSupport.uiFailure(e).getMessage();
+            var message = ui.failure(e).displayMessage();
             return ui.pageAt(request, definitionUrl(pid, create, expected, fromJson), "definition",
                     () -> definitionModel(pid, create, expected, fromJson, form, json, List.of(), message));
         }
@@ -334,7 +334,7 @@ public class IssuerController {
             IssuerFacade.subjectClaimsWarning(saved).ifPresent(warning -> session.flash(Flash.Level.INFO, warning));
             IssuerFacade.validityWarning(saved).ifPresent(warning -> session.flash(Flash.Level.INFO, warning));
         } catch (RuntimeException e) {
-            session.flash(Flash.Level.INFO, "Gespeichert, aber Hinweise konnten nicht geprüft werden: " + UiSupport.uiFailure(e).getMessage());
+            session.flash(Flash.Level.INFO, "Gespeichert, aber Hinweise konnten nicht geprüft werden: " + ui.failure(e).displayMessage());
         }
     }
 
@@ -349,7 +349,7 @@ public class IssuerController {
             return ui.pageAt(request, definitionUrl(pid, create, expectedId, false), "definition",
                     () -> definitionModel(pid, create, expectedId, false, converted, null, List.of(), null));
         } catch (RuntimeException e) {
-            var message = "Wechsel nicht möglich: " + UiSupport.uiFailure(e).getMessage();
+            var message = "Wechsel nicht möglich: " + ui.failure(e).displayMessage();
             return ui.pageAt(request, definitionUrl(pid, create, expectedId, !toJson), "definition",
                     () -> definitionModel(pid, create, expectedId, !toJson, form, json, List.of(), message));
         }

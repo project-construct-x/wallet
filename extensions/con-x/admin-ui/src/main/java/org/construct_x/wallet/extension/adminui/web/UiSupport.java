@@ -37,6 +37,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -54,10 +55,11 @@ public class UiSupport {
     private final AdminUiConfig config;
     private final UnaryOperator<String> didOfParticipant;
     private final Audit audit;
+    private final Monitor monitor;
     private final Formatter formatter = new Formatter();
 
     public UiSupport(TemplateRenderer renderer, AdminUiConfig config) {
-        this(renderer, config, UnaryOperator.identity(), new Audit(new Monitor() { }));
+        this(renderer, config, UnaryOperator.identity(), new Audit(new Monitor() { }), new Monitor() { });
     }
 
     /**
@@ -66,12 +68,14 @@ public class UiSupport {
      * @param didOfParticipant the DID of a participant context id (the id itself if it has none), so that pages name
      *                         a participant by its DID: that is the id the other dataspace participants know
      * @param audit            where write actions are recorded
+     * @param monitor          where unexpected failures are logged with the details the page does not show
      */
-    public UiSupport(TemplateRenderer renderer, AdminUiConfig config, UnaryOperator<String> didOfParticipant, Audit audit) {
+    public UiSupport(TemplateRenderer renderer, AdminUiConfig config, UnaryOperator<String> didOfParticipant, Audit audit, Monitor monitor) {
         this.renderer = renderer;
         this.config = config;
         this.didOfParticipant = didOfParticipant;
         this.audit = audit;
+        this.monitor = monitor;
     }
 
     public AdminUiConfig config() {
@@ -135,9 +139,9 @@ public class UiSupport {
             values.put("currentPath", path);
             return Response.ok(render(template, session, values), HTML);
         } catch (RuntimeException e) {
-            var failure = uiFailure(e);
+            var failure = failure(e);
             var values = new HashMap<String, Object>();
-            values.put("message", failure.getMessage());
+            values.put("message", failure.displayMessage());
             values.put("status", failure.getStatus());
             values.put("currentPath", path);
             return Response.status(failure.getStatus()).type(HTML).entity(render("error", session, values));
@@ -157,8 +161,8 @@ public class UiSupport {
             values.put("assetVersion", StaticResourceController.VERSION);
             return Response.ok(renderer.render(template, values), HTML).build();
         } catch (RuntimeException e) {
-            var failure = uiFailure(e);
-            return Response.status(failure.getStatus()).type(MediaType.TEXT_PLAIN_TYPE).entity(failure.getMessage()).build();
+            var failure = failure(e);
+            return Response.status(failure.getStatus()).type(MediaType.TEXT_PLAIN_TYPE).entity(failure.displayMessage()).build();
         }
     }
 
@@ -224,7 +228,7 @@ public class UiSupport {
      * Shows a failure as error flash message on the page at {@code redirectPath}.
      */
     public Response failed(HttpServletRequest request, RuntimeException failure, String redirectPath) {
-        session(request).flash(Flash.Level.ERROR, uiFailure(failure).getMessage());
+        session(request).flash(Flash.Level.ERROR, failure(failure).displayMessage());
         return redirect(redirectPath);
     }
 
@@ -266,18 +270,28 @@ public class UiSupport {
     }
 
     /**
-     * Finds the user-facing failure in an exception chain; transaction contexts may wrap a {@link UiException}.
+     * Finds the user-facing failure in an exception chain; transaction contexts may wrap a {@link UiException}. Any
+     * other exception is logged with a short reference, and the admin sees only that reference: messages of foreign
+     * exceptions (SQL, vault, HTTP clients) can carry internal details and are not shown on the page.
      */
-    public static UiException uiFailure(Throwable e) {
+    public UiException failure(Throwable e) {
         for (var cause = e; cause != null; cause = cause.getCause()) {
             if (cause instanceof UiException ui) {
                 return ui;
             }
             if (cause instanceof UnsupportedOperationException) {
-                return new UiException(501, "Von EDC nicht implementiert: " + cause.getMessage());
+                var reference = logged("Operation not implemented by EDC", e);
+                return new UiException(501, "Von EDC nicht implementiert (Referenz %s, Details im Log).".formatted(reference));
             }
         }
-        return new UiException(500, "Unerwarteter Fehler: " + e.getClass().getSimpleName() + (e.getMessage() == null ? "" : ": " + e.getMessage()));
+        var reference = logged("Unexpected failure", e);
+        return new UiException(500, "Unerwarteter Fehler (Referenz %s, Details im Log).".formatted(reference));
+    }
+
+    private String logged(String what, Throwable e) {
+        var reference = UUID.randomUUID().toString().substring(0, 8);
+        monitor.severe("%s [ref=%s]".formatted(what, reference), e);
+        return reference;
     }
 
     /**

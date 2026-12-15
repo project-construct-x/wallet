@@ -181,7 +181,7 @@ public class AdminUiExtension implements ServiceExtension {
         var audit = new Audit(uiMonitor);
         var holderFacade = new HolderFacade(participantContextService, didDocumentService, keyPairService, credentialStore,
                 credentialRequestManager, holderCredentialRequestStore, vault, config);
-        var ui = new UiSupport(renderer, config, holderFacade::didOf, audit);
+        var ui = new UiSupport(renderer, config, holderFacade::didOf, audit, uiMonitor);
         var issuerFacade = new IssuerFacade(participantContextService, holderService, attestationDefinitionService, attestationValidatorRegistry, attestationSourceFactoryRegistry,
                 credentialDefinitionService, issuanceProcessService, credentialStatusService, credentialStore, transactionContext, mapper);
         var dashboardFacade = new DashboardFacade(holderFacade, issuerFacade, clock);

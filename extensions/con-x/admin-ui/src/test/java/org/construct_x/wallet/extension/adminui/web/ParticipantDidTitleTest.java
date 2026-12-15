@@ -20,6 +20,7 @@ import org.construct_x.wallet.extension.adminui.UiTestFixtures;
 import org.construct_x.wallet.extension.adminui.facade.Views.ParticipantView;
 import org.eclipse.edc.identityhub.spi.participantcontext.model.IdentityHubParticipantContext;
 import org.eclipse.edc.participantcontext.spi.types.ParticipantContextState;
+import org.eclipse.edc.spi.monitor.Monitor;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -46,7 +47,7 @@ class ParticipantDidTitleTest {
     void uiSupport_resolvesDidForPidAndParticipantId() {
         var captured = mock(TemplateRenderer.class);
         when(captured.render(anyString(), argThat(m -> true))).thenReturn("<html></html>");
-        var ui = new UiSupport(captured, UiTestFixtures.config(), id -> "user-consumer".equals(id) ? DID : id, mock(Audit.class));
+        var ui = new UiSupport(captured, UiTestFixtures.config(), id -> "user-consumer".equals(id) ? DID : id, mock(Audit.class), mock(Monitor.class));
         var request = mock(HttpServletRequest.class);
         UiTestFixtures.loggedIn(request);
         when(request.getRequestURI()).thenReturn("/ui/issuer");

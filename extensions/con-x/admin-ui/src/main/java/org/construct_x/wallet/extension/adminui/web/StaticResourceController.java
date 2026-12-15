@@ -34,11 +34,11 @@ import java.util.TreeSet;
 @Path("/static")
 public class StaticResourceController {
 
-    private static final Map<String, String> FILES = Map.of(
-            "app.css", "text/css;charset=UTF-8",
-            "app.js", "text/javascript;charset=UTF-8",
-            "htmx.min.js", "text/javascript;charset=UTF-8",
-            "construct-x-logo.jpg", "image/jpeg");
+    private static final Map<String, StaticFile> FILES = Map.of(
+            "app.css", new StaticFile("adminui/static/app.css", "text/css;charset=UTF-8"),
+            "app.js", new StaticFile("adminui/static/app.js", "text/javascript;charset=UTF-8"),
+            "htmx.min.js", new StaticFile("adminui/static/htmx.min.js", "text/javascript;charset=UTF-8"),
+            "construct-x-logo.jpg", new StaticFile("adminui/static/construct-x-logo.jpg", "image/jpeg"));
 
     /**
      * Short hash over all static files; changes exactly when one of them changes.
@@ -48,15 +48,16 @@ public class StaticResourceController {
     @GET
     @Path("/{name}")
     public Response file(@PathParam("name") String name) throws IOException {
-        var type = FILES.get(name);
-        if (type == null) {
+        // the request only selects an entry; the classpath location comes from the table, never from the request
+        var file = FILES.get(name);
+        if (file == null) {
             return Response.status(Response.Status.NOT_FOUND).build();
         }
-        try (var in = StaticResourceController.class.getClassLoader().getResourceAsStream("adminui/static/" + name)) {
+        try (var in = StaticResourceController.class.getClassLoader().getResourceAsStream(file.resource())) {
             if (in == null) {
                 return Response.status(Response.Status.NOT_FOUND).build();
             }
-            return Response.ok(in.readAllBytes(), type).build();
+            return Response.ok(in.readAllBytes(), file.contentType()).build();
         }
     }
 
@@ -64,7 +65,7 @@ public class StaticResourceController {
         try {
             var digest = MessageDigest.getInstance("SHA-256");
             for (var name : new TreeSet<>(FILES.keySet())) {
-                try (var in = StaticResourceController.class.getClassLoader().getResourceAsStream("adminui/static/" + name)) {
+                try (var in = StaticResourceController.class.getClassLoader().getResourceAsStream(FILES.get(name).resource())) {
                     if (in != null) {
                         digest.update(in.readAllBytes());
                     }
@@ -76,5 +77,8 @@ public class StaticResourceController {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private record StaticFile(String resource, String contentType) {
     }
 }

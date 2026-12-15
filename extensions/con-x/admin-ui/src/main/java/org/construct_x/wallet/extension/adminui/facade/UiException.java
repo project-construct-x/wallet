@@ -20,6 +20,7 @@ package org.construct_x.wallet.extension.adminui.facade;
 public class UiException extends RuntimeException {
 
     private final int status;
+    private final String displayMessage;
 
     public UiException(String message) {
         this(400, message);
@@ -28,6 +29,7 @@ public class UiException extends RuntimeException {
     public UiException(int status, String message) {
         super(message);
         this.status = status;
+        this.displayMessage = message;
     }
 
     public static UiException notFound(String message) {
@@ -36,5 +38,13 @@ public class UiException extends RuntimeException {
 
     public int getStatus() {
         return status;
+    }
+
+    /**
+     * The text for the admin. Same as {@link #getMessage()}, but only ever text this UI wrote on purpose: pages show
+     * this and never the message of an arbitrary exception.
+     */
+    public String displayMessage() {
+        return displayMessage;
     }
 }

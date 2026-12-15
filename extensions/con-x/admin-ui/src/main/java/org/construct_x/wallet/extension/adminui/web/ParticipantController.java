@@ -119,7 +119,7 @@ public class ParticipantController {
             return ui.pageAt(request, tabLink(id, "sts"), "secrets", () -> model("nav", "participants", "participantId", id,
                     "title", "Participant angelegt", "apiKey", response.apiKey(), "clientId", response.clientId(), "clientSecret", response.clientSecret()));
         } catch (RuntimeException e) {
-            var message = UiSupport.uiFailure(e).getMessage();
+            var message = ui.failure(e).displayMessage();
             return ui.pageAt(request, formUrl, "participant-new", () -> newFormModel(input, message));
         }
     }
@@ -341,7 +341,7 @@ public class ParticipantController {
                 walletState = credential.state();
                 result = revocationCheck.check(credential);
             } catch (RuntimeException e) {
-                result = new RevocationCheck.Result(RevocationCheck.Outcome.FAILED, UiSupport.uiFailure(e).getMessage(), List.of(), clock.instant());
+                result = new RevocationCheck.Result(RevocationCheck.Outcome.FAILED, ui.failure(e).displayMessage(), List.of(), clock.instant());
             }
             ui.audit(request, "credential.revocation-check", credentialId + " " + result.outcome(), result.outcome() != RevocationCheck.Outcome.FAILED);
             return model("participantId", id, "credentialId", credentialId, "check", result, "walletState", walletState);
